@@ -1,0 +1,137 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -2566,6 +2566,7 @@ VmsdHandleLanding
+ static volatile LONG g_PhysicalDeltaY = 0;
+ static PVOID g_MouseCallbackSlot = NULL;
+ static PDEVICE_OBJECT g_MousePortDevice = NULL;
++static BOOLEAN g_MouseDeviceReferenced = FALSE;
+ 
+ static LONG
+ VmsdPhysicalAbs(
+@@ -2744,6 +2745,99 @@ VmsdIsHidDriver
+     return TRUE;
+ }
+ 
++/*
++ * Device del raton fisico: se recorre la lista de la clase y se elige el que
++ * tiene extension y un HidClass por debajo en la pila (HID par).
++ */
++
++#define VMSD_MOUSE_STACK_DEPTH 8
++
++static BOOLEAN
++VmsdIsHidDriver(
++    _In_ PDEVICE_OBJECT DeviceObject
++    )
++{
++    UNICODE_STRING hidName;
++    PDRIVER_OBJECT driver;
++
++    driver = DeviceObject->DriverObject;
++    if (driver == NULL || driver->DriverName.Buffer == NULL) {
++        return FALSE;
++    }
++
++    RtlInitUnicodeString(&hidName, L"\\Driver\\HidClass");
++
++    return RtlEqualUnicodeString(&driver->DriverName, &hidName, TRUE);
++}
++
++static BOOLEAN
++VmsdHasHidBelow(
++    _In_ PDEVICE_OBJECT DeviceObject
++    )
++{
++    PDEVICE_OBJECT current;
++    PDEVICE_OBJECT lower;
++    ULONG depth;
++
++    current = DeviceObject;
++
++    for (depth = 0; depth < VMSD_MOUSE_STACK_DEPTH; depth++) {
++        lower = IoGetLowerDeviceObject(current);
++        if (lower == NULL) {
++            break;
++        }
++
++        if (VmsdIsHidDriver(lower)) {
++            ObDereferenceObject(lower);
++            if (current != DeviceObject) {
++                ObDereferenceObject(current);
++            }
++            return TRUE;
++        }
++
++        if (current != DeviceObject) {
++            ObDereferenceObject(current);
++        }
++
++        current = lower;
++    }
++
++    if (current != DeviceObject) {
++        ObDereferenceObject(current);
++    }
++
++    return FALSE;
++}
++
++static PDEVICE_OBJECT
++VmsdFindPhysicalMouse(VOID)
++{
++    PDEVICE_OBJECT device;
++    PDEVICE_OBJECT fallback = NULL;
++
++    if (g_MouclassDriver == NULL) {
++        return NULL;
++    }
++
++    for (device = g_MouclassDriver->DeviceObject;
++         device != NULL;
++         device = device->NextDevice) {
++        if (device->DeviceExtension == NULL) {
++            continue;
++        }
++
++        if (VmsdHasHidBelow(device)) {
++            return device;
++        }
++
++        if (fallback == NULL) {
++            fallback = device;
++        }
++    }
++
++    return fallback;
++}
++
+ static NTSTATUS
+ VmsdMouclassInitialize(VOID)
+ {
+@@ -2834,7 +2928,13 @@ VmsdMouclassInitialize
+ 
+     g_MouclassDriver = driverObject;
+     g_MouseClassFileObject = fileObject;
+-    g_MouseClassDevice = deviceObject;
++    g_MouseClassDevice = VmsdFindPhysicalMouse();
++    if (g_MouseClassDevice == NULL) {
++        g_MouseClassDevice = deviceObject;
++    } else if (g_MouseClassDevice != deviceObject) {
++        ObReferenceObject(g_MouseClassDevice);
++        g_MouseDeviceReferenced = TRUE;
++    }
+     g_MouseClassServiceCallback = callback;
+ 
+     (VOID)VmsdMouseHookInstall();
+@@ -2854,6 +2954,11 @@ VmsdMouclassUninitialize
+ VmsdMouclassUninitialize(VOID)
+ {
+     VmsdMouseHookUninstall();
++
++    if (g_MouseDeviceReferenced && g_MouseClassDevice != NULL) {
++        ObDereferenceObject(g_MouseClassDevice);
++        g_MouseDeviceReferenced = FALSE;
++    }
+ 
+     g_MouseClassServiceCallback = NULL;
+     g_MouseClassDevice = NULL;

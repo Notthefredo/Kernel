@@ -1,0 +1,167 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -1,12 +1,89 @@ VmsdBuildDeviceName
+ #include <ntddk.h>
+ #define VMSD_POOL_TAG 'vMsD'
+ 
++#define VMSD_HEX_PREFIX_CCH 8
++#define VMSD_DEVICE_NAME_CCH 64
++
+ static PDEVICE_OBJECT g_DeviceObject = NULL;
+ 
+-// DriverEntry, un device, un dispatch, unload.
++/*
++ * \Device\ + nombre de sesion del driver. El loader registra el servicio con
++ * 8 digitos hexadecimales delante (p.ej. a1b2c3d4_vMsD) y el device usa ese
++ * mismo nombre. Sin allocaciones: el buffer lo pone el llamador.
++ */
++static NTSTATUS
++VmsdBuildDeviceName(
++    _In_ PDRIVER_OBJECT DriverObject,
++    _Out_ PUNICODE_STRING DeviceName,
++    _Out_writes_(VMSD_DEVICE_NAME_CCH) PWSTR Buffer
++    )
++{
++    static const WCHAR devicePrefix[] = L"\\Device\\";
++    const SIZE_T prefixBytes = sizeof(devicePrefix) - sizeof(WCHAR);
++    UNICODE_STRING sessionName;
++    SIZE_T sessionBytes;
++    SIZE_T totalBytes;
++    USHORT i;
++
++    DeviceName->Buffer = NULL;
++    DeviceName->Length = 0;
++    DeviceName->MaximumLength = 0;
++
++    if (DriverObject->DriverName.Buffer == NULL ||
++        DriverObject->DriverName.Length == 0) {
++        return STATUS_OBJECT_NAME_INVALID;
++    }
++
++    /* Quedarse con lo que sigue al ultimo backslash: \Driver\<sesion>. */
++    sessionName = DriverObject->DriverName;
++    i = (USHORT)(sessionName.Length / sizeof(WCHAR));
++    while (i > 0 && sessionName.Buffer[i - 1] != L'\\') {
++        i--;
++    }
++    if (i == 0) {
++        return STATUS_OBJECT_NAME_INVALID;
++    }
++    sessionName.Buffer += i;
++    sessionName.Length -= (USHORT)(i * sizeof(WCHAR));
++
++    sessionBytes = sessionName.Length;
++    if (sessionBytes < VMSD_HEX_PREFIX_CCH * sizeof(WCHAR)) {
++        return STATUS_OBJECT_NAME_INVALID;
++    }
++
++    /* El prefijo de la sesion son 8 digitos hexadecimales. */
++    for (i = 0; i < VMSD_HEX_PREFIX_CCH; i++) {
++        const WCHAR c = sessionName.Buffer[i];
++
++        if (!((c >= L'0' && c <= L'9') ||
++              (c >= L'a' && c <= L'f') ||
++              (c >= L'A' && c <= L'F'))) {
++            return STATUS_OBJECT_NAME_INVALID;
++        }
++    }
++
++    totalBytes = prefixBytes + sessionBytes;
++    if (totalBytes + sizeof(WCHAR) > VMSD_DEVICE_NAME_CCH * sizeof(WCHAR)) {
++        return STATUS_OBJECT_NAME_INVALID;
++    }
++
++    RtlCopyMemory(Buffer, devicePrefix, prefixBytes);
++    RtlCopyMemory(
++        (PUCHAR)Buffer + prefixBytes,
++        sessionName.Buffer,
++        sessionBytes
++        );
++    Buffer[totalBytes / sizeof(WCHAR)] = L'\0';
++
++    DeviceName->Buffer = Buffer;
++    DeviceName->Length = (USHORT)totalBytes;
++    DeviceName->MaximumLength = (USHORT)(VMSD_DEVICE_NAME_CCH * sizeof(WCHAR));
++
++    return STATUS_SUCCESS;
++}
+ 
+ static NTSTATUS
+-VmsdDispatch(
++VmsdDispatchCreateClose(
+     _In_ PDEVICE_OBJECT DeviceObject,
+     _In_ PIRP Irp
+     )
+@@ -18,6 +95,35 @@ VmsdDispatchDeviceControl
+     IoCompleteRequest(Irp, IO_NO_INCREMENT);
+ 
+     return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++VmsdDispatchDeviceControl(
++    _In_ PDEVICE_OBJECT DeviceObject,
++    _In_ PIRP Irp
++    )
++{
++    PIO_STACK_LOCATION irpSp;
++    NTSTATUS status;
++
++    UNREFERENCED_PARAMETER(DeviceObject);
++
++    irpSp = IoGetCurrentIrpStackLocation(Irp);
++
++#pragma warning(push)
++#pragma warning(disable:4065) /* switch sin casos: todo cae en default */
++    switch (irpSp->Parameters.DeviceIoControl.IoControlCode) {
++    default:
++        status = STATUS_INVALID_DEVICE_REQUEST;
++        break;
++    }
++#pragma warning(pop)
++
++    Irp->IoStatus.Status = status;
++    Irp->IoStatus.Information = 0;
++    IoCompleteRequest(Irp, IO_NO_INCREMENT);
++
++    return status;
+ }
+ 
+ static VOID
+@@ -39,12 +145,20 @@ DriverEntry
+     _In_ PUNICODE_STRING RegistryPath
+     )
+ {
++    WCHAR deviceNameBuffer[VMSD_DEVICE_NAME_CCH];
++    UNICODE_STRING deviceName;
+     NTSTATUS status;
+-    UNICODE_STRING deviceName;
+ 
+     UNREFERENCED_PARAMETER(RegistryPath);
+ 
+-    RtlInitUnicodeString(&deviceName, L"\\Device\\vmsd");
++    status = VmsdBuildDeviceName(
++        DriverObject,
++        &deviceName,
++        deviceNameBuffer
++        );
++    if (!NT_SUCCESS(status)) {
++        return status;
++    }
+ 
+     status = IoCreateDevice(
+         DriverObject,
+@@ -62,9 +176,10 @@ DriverEntry
+     g_DeviceObject->Flags |= DO_BUFFERED_IO;
+     g_DeviceObject->Flags &= ~DO_DEVICE_INITIALIZING;
+ 
+-    DriverObject->MajorFunction[IRP_MJ_CREATE] = VmsdDispatch;
+-    DriverObject->MajorFunction[IRP_MJ_CLOSE] = VmsdDispatch;
+-    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] = VmsdDispatch;
++    DriverObject->MajorFunction[IRP_MJ_CREATE] = VmsdDispatchCreateClose;
++    DriverObject->MajorFunction[IRP_MJ_CLOSE] = VmsdDispatchCreateClose;
++    DriverObject->MajorFunction[IRP_MJ_DEVICE_CONTROL] =
++        VmsdDispatchDeviceControl;
+     DriverObject->DriverUnload = VmsdUnload;
+ 
+     return STATUS_SUCCESS;

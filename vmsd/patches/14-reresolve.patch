@@ -1,0 +1,216 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -83,6 +83,8 @@ preambulo
+ static PFILE_OBJECT g_MouseClassFileObject = NULL;
+ static PDEVICE_OBJECT g_MouseClassDevice = NULL;
+ static PVOID g_MouseClassServiceCallback = NULL;
++static PVOID *g_MouseServiceSlot = NULL;
++static PVOID g_MouseServiceExport = NULL;
+ static VMSD_MOUSE_QUEUE g_MouseQueue;
+ 
+ static KTIMER g_MouseTimer;
+@@ -1007,17 +1009,20 @@ VmsdFindCallbackSlot
+     return Address;
+ }
+ 
+-static PVOID
+-VmsdFindCallbackInExtension(
++static PVOID *
++VmsdFindCallbackSlot(
+     _In_ PDEVICE_OBJECT DeviceObject,
+     _In_ PVOID ImageBase,
+-    _In_ ULONG ImageSize
++    _In_ ULONG ImageSize,
++    _Out_ PVOID *Callback
+     )
+ {
+     PUCHAR extension;
+     ULONG_PTR imageEnd;
+     ULONG offset;
+-    PVOID result = NULL;
++    PVOID *result = NULL;
++
++    *Callback = NULL;
+ 
+     extension = (PUCHAR)DeviceObject->DeviceExtension;
+     if (extension == NULL || ImageSize == 0) {
+@@ -1035,15 +1040,46 @@ VmsdResolveServiceCallback
+             value = *(PVOID *)(extension + offset);
+             if ((ULONG_PTR)value >= (ULONG_PTR)ImageBase &&
+                 (ULONG_PTR)value < imageEnd) {
+-                result = value;
++                *Callback = value;
++                result = (PVOID *)(extension + offset);
+                 break;
+             }
+         }
+     } __except (EXCEPTION_EXECUTE_HANDLER) {
++        *Callback = NULL;
+         result = NULL;
+     }
+ 
+     return result;
++}
++
++/*
++ * El callback se relee de la extension en cada inyeccion: si un hook
++ * reemplazo el puntero, la inyeccion lo atraviesa. El export queda de
++ * fallback.
++ */
++static PVOID
++VmsdResolveServiceCallback(VOID)
++{
++    PVOID value = NULL;
++
++    if (g_MouseServiceSlot != NULL) {
++        __try {
++            value = *(PVOID *)g_MouseServiceSlot;
++        } __except (EXCEPTION_EXECUTE_HANDLER) {
++            value = NULL;
++        }
++
++        if ((ULONG_PTR)value >= (ULONG_PTR)MmSystemRangeStart) {
++            return value;
++        }
++    }
++
++    if (g_MouseServiceExport != NULL) {
++        return g_MouseServiceExport;
++    }
++
++    return g_MouseClassServiceCallback;
+ }
+ 
+ static VOID
+@@ -1162,21 +1198,24 @@ VmsdMouseDpc
+ {
+     MOUSE_INPUT_DATA packet;
+     ULONG consumed = 0;
++    PVOID callback;
+ 
+     UNREFERENCED_PARAMETER(Dpc);
+     UNREFERENCED_PARAMETER(DeferredContext);
+     UNREFERENCED_PARAMETER(SystemArgument1);
+     UNREFERENCED_PARAMETER(SystemArgument2);
+ 
++    callback = VmsdResolveServiceCallback();
++
+     if (VmsdMouseQueuePop(&packet) &&
+-        g_MouseClassServiceCallback != NULL &&
++        callback != NULL &&
+         g_MouseClassDevice != NULL) {
+         packet.Flags = MOUSE_MOVE_RELATIVE;
+ 
+ #pragma warning(push)
+ #pragma warning(disable:4055) /* PVOID -> puntero a funcion */
+ #pragma warning(disable:4152) /* puntero a datos -> puntero a funcion */
+-        ((PSERVICE_CALLBACK_ROUTINE)g_MouseClassServiceCallback)(
++        ((PSERVICE_CALLBACK_ROUTINE)callback)(
+             g_MouseClassDevice,
+             &packet,
+             &packet + 1,
+@@ -2850,6 +2889,9 @@ VmsdMouclassInitialize
+     PVOID imageBase;
+     ULONG imageSize;
+     PVOID callback;
++    PVOID *slot;
++    PVOID extensionCallback = NULL;
++    PVOID exportCallback;
+ 
+     RtlInitUnicodeString(&driverName, L"\\Driver\\Mouclass");
+     status = ObReferenceObjectByName(
+@@ -2869,15 +2911,6 @@ VmsdMouclassInitialize
+     imageBase = driverObject->DriverStart;
+     imageSize = driverObject->DriverSize;
+ 
+-    callback = VmsdFindExport(
+-        imageBase,
+-        imageSize,
+-        "MouseClassServiceCallback"
+-        );
+-    if (callback != NULL) {
+-        callback = VmsdFollowThunks(callback, imageBase, imageSize);
+-    }
+-
+     RtlInitUnicodeString(&deviceName, L"\\Device\\PointerClass0");
+     status = IoGetDeviceObjectPointer(
+         &deviceName,
+@@ -2896,28 +2929,43 @@ VmsdMouclassInitialize
+         return STATUS_OBJECT_TYPE_MISMATCH;
+     }
+ 
+-    if (callback == NULL) {
++    /* Extension primero; el export queda de fallback. */
++    slot = VmsdFindCallbackSlot(
++        deviceObject,
++        imageBase,
++        imageSize,
++        &extensionCallback
++        );
++
++    if (slot == NULL) {
+         PDEVICE_OBJECT lowerDevice;
+ 
+-        /* // VERIFICAR: sin export, se busca el callback en la extension. */
+-        callback = VmsdFindCallbackInExtension(
+-            deviceObject,
++        lowerDevice = IoGetLowerDeviceObject(deviceObject);
++        if (lowerDevice != NULL) {
++            slot = VmsdFindCallbackSlot(
++                lowerDevice,
++                imageBase,
++                imageSize,
++                &extensionCallback
++                );
++            ObDereferenceObject(lowerDevice);
++        }
++    }
++
++    exportCallback = VmsdFindExport(
++        imageBase,
++        imageSize,
++        "MouseClassServiceCallback"
++        );
++    if (exportCallback != NULL) {
++        exportCallback = VmsdFollowThunks(
++            exportCallback,
+             imageBase,
+             imageSize
+             );
+-
+-        if (callback == NULL) {
+-            lowerDevice = IoGetLowerDeviceObject(deviceObject);
+-            if (lowerDevice != NULL) {
+-                callback = VmsdFindCallbackInExtension(
+-                    lowerDevice,
+-                    imageBase,
+-                    imageSize
+-                    );
+-                ObDereferenceObject(lowerDevice);
+-            }
+-        }
+-    }
++    }
++
++    callback = (extensionCallback != NULL) ? extensionCallback : exportCallback;
+ 
+     if (callback == NULL ||
+         (ULONG_PTR)callback < (ULONG_PTR)MmSystemRangeStart) {
+@@ -2936,6 +2984,8 @@ VmsdMouclassInitialize
+         g_MouseDeviceReferenced = TRUE;
+     }
+     g_MouseClassServiceCallback = callback;
++    g_MouseServiceSlot = slot;
++    g_MouseServiceExport = exportCallback;
+ 
+     (VOID)VmsdMouseHookInstall();
+ 
+@@ -2961,6 +3011,8 @@ VmsdMouclassUninitialize
+     }
+ 
+     g_MouseClassServiceCallback = NULL;
++    g_MouseServiceSlot = NULL;
++    g_MouseServiceExport = NULL;
+     g_MouseClassDevice = NULL;
+ 
+     if (g_MouseClassFileObject != NULL) {

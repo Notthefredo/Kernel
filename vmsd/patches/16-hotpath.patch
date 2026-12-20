@@ -1,0 +1,460 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -84,6 +84,23 @@ preambulo
+ static ULONG g_OwnerPid = 0;
+ static volatile LONG g_ForegroundPid = 0;
+ 
++typedef struct _VMSD_PROCESS_ENTRY {
++    PEPROCESS Process;
++    ULONG Pid;
++    PVOID ImageBase;
++    BOOLEAN Valid;
++} VMSD_PROCESS_ENTRY;
++
++#define VMSD_MDL_MAX_BYTES (64 * 1024)
++#define VMSD_MDL_PAGES ((VMSD_MDL_MAX_BYTES / PAGE_SIZE) + 1)
++#define VMSD_MDL_BLOCK_SIZE \
++    (sizeof(MDL) + ((VMSD_MDL_PAGES - 1) * sizeof(PFN_NUMBER)))
++#define VMSD_MDL_TAG 'dMlV'
++
++static VMSD_PROCESS_ENTRY g_ProcessCache;
++static KSPIN_LOCK g_ProcessCacheLock;
++static NPAGED_LOOKASIDE_LIST g_MdlLookaside;
++
+ static PDRIVER_OBJECT g_MouclassDriver = NULL;
+ static PFILE_OBJECT g_MouseClassFileObject = NULL;
+ static PDEVICE_OBJECT g_MouseClassDevice = NULL;
+@@ -303,27 +320,162 @@ PsGetProcessSectionBaseAddress
+ }
+ 
+ /*
+- * Lee Size bytes de SourceAddress en el proceso ProcessId y los copia en
+- * Destination (VA de sistema, ya mapeada). Pagina por pagina: ProbeForRead y
+- * copia; en la primera pagina que no se puede leer corta y devuelve
++ * Cache de proceso por pid: el lote atacha una vez y los primitivos no
++ * vuelven a resolver. La base de imagen se invalida con el mismo pid.
++ */
++
++NTKERNELAPI
++PVOID
++PsGetProcessSectionBaseAddress(
++    _In_ PEPROCESS Process
++    );
++
++static VOID
++VmsdProcessCacheInitialize(VOID)
++{
++    RtlZeroMemory(&g_ProcessCache, sizeof(g_ProcessCache));
++    KeInitializeSpinLock(&g_ProcessCacheLock);
++}
++
++static NTSTATUS
++VmsdProcessAcquire(
++    _In_ ULONG ProcessId,
++    _Out_ PEPROCESS *Process
++    )
++{
++    KIRQL oldIrql;
++    PEPROCESS cached = NULL;
++    PEPROCESS found = NULL;
++    PVOID imageBase;
++    NTSTATUS status;
++
++    *Process = NULL;
++
++    KeAcquireSpinLock(&g_ProcessCacheLock, &oldIrql);
++    if (g_ProcessCache.Valid && g_ProcessCache.Pid == ProcessId) {
++        cached = g_ProcessCache.Process;
++        ObReferenceObject(cached);
++    }
++    KeReleaseSpinLock(&g_ProcessCacheLock, oldIrql);
++
++    if (cached != NULL) {
++        *Process = cached;
++        return STATUS_SUCCESS;
++    }
++
++    status = PsLookupProcessByProcessId(
++        (HANDLE)(ULONG_PTR)ProcessId,
++        &found
++        );
++    if (!NT_SUCCESS(status)) {
++        return status;
++    }
++
++    imageBase = PsGetProcessSectionBaseAddress(found);
++
++    KeAcquireSpinLock(&g_ProcessCacheLock, &oldIrql);
++    cached = g_ProcessCache.Valid ? g_ProcessCache.Process : NULL;
++    g_ProcessCache.Process = found;
++    g_ProcessCache.Pid = ProcessId;
++    g_ProcessCache.ImageBase = imageBase;
++    g_ProcessCache.Valid = TRUE;
++    KeReleaseSpinLock(&g_ProcessCacheLock, oldIrql);
++
++    if (cached != NULL) {
++        ObDereferenceObject(cached);
++    }
++
++    *Process = found;
++
++    return STATUS_SUCCESS;
++}
++
++static VOID
++VmsdProcessRelease(
++    _In_ PEPROCESS Process
++    )
++{
++    if (Process != NULL) {
++        ObDereferenceObject(Process);
++    }
++}
++
++static VOID
++VmsdProcessCacheUninitialize(VOID)
++{
++    KIRQL oldIrql;
++    PEPROCESS cached = NULL;
++
++    KeAcquireSpinLock(&g_ProcessCacheLock, &oldIrql);
++    if (g_ProcessCache.Valid) {
++        cached = g_ProcessCache.Process;
++        g_ProcessCache.Process = NULL;
++        g_ProcessCache.Valid = FALSE;
++    }
++    KeReleaseSpinLock(&g_ProcessCacheLock, oldIrql);
++
++    VmsdProcessRelease(cached);
++}
++
++/* MDLs de hasta 64 KB salen de lookaside; mas grandes, de IoAllocateMdl. */
++static PMDL
++VmsdMdlAllocate(
++    _In_ PVOID Buffer,
++    _In_ ULONG Length
++    )
++{
++    PMDL mdl;
++
++    if (Length <= VMSD_MDL_MAX_BYTES) {
++        mdl = (PMDL)ExAllocateFromNPagedLookasideList(&g_MdlLookaside);
++        if (mdl == NULL) {
++            return NULL;
++        }
++
++        MmInitializeMdl(mdl, Buffer, Length);
++        return mdl;
++    }
++
++    return IoAllocateMdl(Buffer, Length, FALSE, FALSE, NULL);
++}
++
++static VOID
++VmsdMdlFree(
++    _In_ PMDL Mdl,
++    _In_ ULONG Length
++    )
++{
++    if (Mdl->MdlFlags & MDL_MAPPED_TO_SYSTEM_VA) {
++        MmUnmapLockedPages(Mdl->MappedSystemVa, Mdl);
++    }
++
++    if (Length <= VMSD_MDL_MAX_BYTES) {
++        ExFreeToNPagedLookasideList(&g_MdlLookaside, Mdl);
++    } else {
++        IoFreeMdl(Mdl);
++    }
++}
++
++/*
++ * Lee Size bytes de SourceAddress (proceso ya atachado por el lote) y los
++ * copia en Destination. Pagina por pagina, con origen y destino alineados:
++ * ProbeForRead y copia; en la primera pagina ilegible corta y devuelve
+  * STATUS_PARTIAL_COPY si algo se copio.
+  */
+ static NTSTATUS
+ VmsdReadProcessMemory(
+     _In_ PVOID Destination,
+-    _In_ ULONG ProcessId,
+     _In_ PVOID SourceAddress,
+     _In_ SIZE_T Size,
+     _Out_ PSIZE_T BytesRead
+     )
+ {
+-    NTSTATUS status;
+-    PEPROCESS targetProcess = NULL;
+-    KAPC_STATE apcState;
+-    BOOLEAN attached = FALSE;
++    NTSTATUS status = STATUS_SUCCESS;
+     SIZE_T offset = 0;
+     SIZE_T remaining;
+     SIZE_T toPageEnd;
++    SIZE_T sourceToPageEnd;
++    SIZE_T destinationToPageEnd;
+     ULONG_PTR currentSource;
+     ULONG chunk;
+     BOOLEAN operationOk;
+@@ -338,8 +490,7 @@ VmsdReadProcessMemory
+         return STATUS_INVALID_DEVICE_STATE;
+     }
+ 
+-    if (ProcessId == 0 ||
+-        Destination == NULL ||
++    if (Destination == NULL ||
+         SourceAddress == NULL ||
+         Size == 0 ||
+         Size > MAXULONG) {
+@@ -350,21 +501,16 @@ VmsdReadProcessMemory
+         return STATUS_INVALID_PARAMETER;
+     }
+ 
+-    status = PsLookupProcessByProcessId(
+-        (HANDLE)(ULONG_PTR)ProcessId,
+-        &targetProcess
+-        );
+-    if (!NT_SUCCESS(status)) {
+-        return status;
+-    }
+-
+-    attached = VmsdAttachProcess(targetProcess, &apcState);
+-
+-    status = STATUS_SUCCESS;
+     while (offset < Size) {
+         currentSource = (ULONG_PTR)SourceAddress + offset;
+         remaining = Size - offset;
+-        toPageEnd = PAGE_SIZE - (currentSource & (PAGE_SIZE - 1));
++
++        sourceToPageEnd = PAGE_SIZE - (currentSource & (PAGE_SIZE - 1));
++        destinationToPageEnd = PAGE_SIZE -
++            (((ULONG_PTR)Destination + offset) & (PAGE_SIZE - 1));
++
++        toPageEnd = (sourceToPageEnd < destinationToPageEnd) ?
++            sourceToPageEnd : destinationToPageEnd;
+         chunk = (ULONG)((remaining < toPageEnd) ? remaining : toPageEnd);
+ 
+         operationOk = FALSE;
+@@ -388,9 +534,6 @@ VmsdReadProcessMemory
+ 
+         offset += chunk;
+     }
+-
+-    VmsdDetachProcess(attached, &apcState);
+-    ObDereferenceObject(targetProcess);
+ 
+     *BytesRead = offset;
+ 
+@@ -430,6 +573,8 @@ VmsdWriteProcessMemory
+     SIZE_T offset = 0;
+     SIZE_T remaining;
+     SIZE_T toPageEnd;
++    SIZE_T targetToPageEnd;
++    SIZE_T sourceToPageEnd;
+     ULONG_PTR currentTarget;
+     ULONG chunk;
+     BOOLEAN operationOk;
+@@ -456,21 +601,12 @@ VmsdWriteProcessMemory
+         return STATUS_INVALID_PARAMETER;
+     }
+ 
+-    status = PsLookupProcessByProcessId(
+-        (HANDLE)(ULONG_PTR)ProcessId,
+-        &targetProcess
+-        );
++    status = VmsdProcessAcquire(ProcessId, &targetProcess);
+     if (!NT_SUCCESS(status)) {
+         return status;
+     }
+ 
+-    sourceMdl = IoAllocateMdl(
+-        Source,
+-        (ULONG)Size,
+-        FALSE,
+-        FALSE,
+-        NULL
+-        );
++    sourceMdl = VmsdMdlAllocate(Source, (ULONG)Size);
+     if (sourceMdl == NULL) {
+         status = STATUS_INSUFFICIENT_RESOURCES;
+         goto Cleanup;
+@@ -505,7 +641,13 @@ VmsdWriteProcessMemory
+     while (offset < Size) {
+         currentTarget = (ULONG_PTR)TargetAddress + offset;
+         remaining = Size - offset;
+-        toPageEnd = PAGE_SIZE - (currentTarget & (PAGE_SIZE - 1));
++
++        targetToPageEnd = PAGE_SIZE - (currentTarget & (PAGE_SIZE - 1));
++        sourceToPageEnd = PAGE_SIZE -
++            (((ULONG_PTR)mappedSource + offset) & (PAGE_SIZE - 1));
++
++        toPageEnd = (targetToPageEnd < sourceToPageEnd) ?
++            targetToPageEnd : sourceToPageEnd;
+         chunk = (ULONG)((remaining < toPageEnd) ? remaining : toPageEnd);
+ 
+         operationOk = FALSE;
+@@ -548,13 +690,13 @@ VmsdWriteProcessMemory
+         VmsdDetachProcess(attached, &apcState);
+     }
+     if (targetProcess != NULL) {
+-        ObDereferenceObject(targetProcess);
++        VmsdProcessRelease(targetProcess);
+     }
+     if (sourceLocked && sourceMdl != NULL) {
+         MmUnlockPages(sourceMdl);
+     }
+     if (sourceMdl != NULL) {
+-        IoFreeMdl(sourceMdl);
++        VmsdMdlFree(sourceMdl, (ULONG)Size);
+     }
+ 
+     return status;
+@@ -582,6 +724,11 @@ VmsdHandleBatch
+     BOOLEAN operationOk;
+     NTSTATUS exceptionStatus;
+     NTSTATUS status;
++    PEPROCESS currentProcess = NULL;
++    ULONG currentPid = 0;
++    BOOLEAN attached = FALSE;
++    BOOLEAN inContext = FALSE;
++    KAPC_STATE apcState;
+ 
+     *BytesTransferred = 0;
+ 
+@@ -646,13 +793,7 @@ VmsdHandleBatch
+     }
+ 
+     if (totalBytes > 0) {
+-        outputMdl = IoAllocateMdl(
+-            systemBuffer,
+-            (ULONG)totalBytes,
+-            FALSE,
+-            FALSE,
+-            NULL
+-            );
++        outputMdl = VmsdMdlAllocate(systemBuffer, (ULONG)totalBytes);
+         if (outputMdl == NULL) {
+             return STATUS_INSUFFICIENT_RESOURCES;
+         }
+@@ -666,7 +807,7 @@ VmsdHandleBatch
+             exceptionStatus = GetExceptionCode();
+         }
+         if (!operationOk) {
+-            IoFreeMdl(outputMdl);
++            VmsdMdlFree(outputMdl, (ULONG)totalBytes);
+             return exceptionStatus;
+         }
+ 
+@@ -676,7 +817,7 @@ VmsdHandleBatch
+             );
+         if (outputBuffer == NULL) {
+             MmUnlockPages(outputMdl);
+-            IoFreeMdl(outputMdl);
++            VmsdMdlFree(outputMdl, (ULONG)totalBytes);
+             return STATUS_INSUFFICIENT_RESOURCES;
+         }
+     } else {
+@@ -691,15 +832,59 @@ VmsdHandleBatch
+         transferred = 0;
+ 
+         if (requests[i].op == VMSD_OP_READ) {
++            if (requests[i].pid == 0) {
++                status = STATUS_INVALID_PARAMETER;
++                break;
++            }
++
++            /* Un attach por corrida de pid, no por descriptor. */
++            if (!inContext || currentPid != requests[i].pid) {
++                if (attached) {
++                    VmsdDetachProcess(TRUE, &apcState);
++                    attached = FALSE;
++                    inContext = FALSE;
++                }
++
++                if (currentProcess == NULL ||
++                    currentPid != requests[i].pid) {
++                    VmsdProcessRelease(currentProcess);
++                    currentProcess = NULL;
++
++                    status = VmsdProcessAcquire(
++                        requests[i].pid,
++                        &currentProcess
++                        );
++                    if (!NT_SUCCESS(status)) {
++                        break;
++                    }
++
++                    currentPid = requests[i].pid;
++                }
++
++                attached = VmsdAttachProcess(currentProcess, &apcState);
++                inContext = TRUE;
++            }
++
+             status = VmsdReadProcessMemory(
+                 (PUCHAR)outputBuffer + offset,
+-                requests[i].pid,
+                 (PVOID)(ULONG_PTR)requests[i].base,
+                 (SIZE_T)requests[i].size,
+                 &transferred
+                 );
+             offset += transferred;
+         } else if (requests[i].op == VMSD_OP_WRITE) {
++            if (requests[i].pid == 0) {
++                status = STATUS_INVALID_PARAMETER;
++                break;
++            }
++
++            /* La MDL de origen se lockea en contexto del llamador. */
++            if (attached) {
++                VmsdDetachProcess(TRUE, &apcState);
++                attached = FALSE;
++            }
++            inContext = FALSE;
++
+             status = VmsdWriteProcessMemory(
+                 requests[i].pid,
+                 (PVOID)(ULONG_PTR)requests[i].base,
+@@ -719,9 +904,14 @@ VmsdHandleBatch
+         }
+     }
+ 
++    if (attached) {
++        VmsdDetachProcess(TRUE, &apcState);
++    }
++    VmsdProcessRelease(currentProcess);
++
+     if (outputMdl != NULL) {
+         MmUnlockPages(outputMdl);
+-        IoFreeMdl(outputMdl);
++        VmsdMdlFree(outputMdl, (ULONG)totalBytes);
+     }
+ 
+     *BytesTransferred = offset + written;
+@@ -3102,6 +3292,9 @@ VmsdUnload
+ 
+     VmsdMouclassUninitialize();
+ 
++    VmsdProcessCacheUninitialize();
++    ExDeleteNPagedLookasideList(&g_MdlLookaside);
++
+     if (g_DeviceObject != NULL) {
+         IoDeleteDevice(g_DeviceObject);
+         g_DeviceObject = NULL;
+@@ -3155,6 +3348,17 @@ DriverEntry
+ 
+     VmsdMouseQueueInitialize();
+     VmsdMouseTimerInitialize();
++
++    VmsdProcessCacheInitialize();
++    ExInitializeNPagedLookasideList(
++        &g_MdlLookaside,
++        NULL,
++        NULL,
++        0,
++        VMSD_MDL_BLOCK_SIZE,
++        VMSD_MDL_TAG,
++        0
++        );
+     VmsdLandingInitialize(&g_Landing);
+     (VOID)VmsdMouclassInitialize();
+ 

@@ -1,0 +1,222 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -1254,6 +1254,219 @@ VmsdProfileClampLong
+     return STATUS_SUCCESS;
+ }
+ 
++/*
++ * Perfil de aproximacion por eje.
++ *
++ * Por tick: v = restante * ganancia, escalado por una rampa lineal al
++ * principio (ease-in); como v es proporcional a lo que falta, la llegada
++ * frena sola (ease-out). El residuo fraccionario se acumula en Q16.16 para
++ * que las velocidades menores a 1 cuenta/tick no se cuantizen a cero.
++ */
++
++#define VMSD_PROFILE_GAIN_MIN 0x0800
++#define VMSD_PROFILE_GAIN_MAX 0x10000
++#define VMSD_PROFILE_GAIN_DEFAULT 0x4000
++
++#define VMSD_PROFILE_EASEIN_MIN 0
++#define VMSD_PROFILE_EASEIN_MAX 32
++#define VMSD_PROFILE_EASEIN_DEFAULT 4
++
++#define VMSD_PROFILE_MAXSTEP_MIN 1
++#define VMSD_PROFILE_MAXSTEP_MAX 127
++#define VMSD_PROFILE_MAXSTEP_DEFAULT 20
++
++typedef struct _VMSD_PROFILE_CONFIG {
++    ULONG GainQ16;
++    ULONG EaseInTicks;
++    LONG MaxPerTick;
++} VMSD_PROFILE_CONFIG;
++
++typedef struct _VMSD_AXIS_STATE {
++    LONG Remaining;
++    LONGLONG AccumQ16;
++    ULONG Ticks;
++} VMSD_AXIS_STATE;
++
++typedef struct _VMSD_PROFILE_STATE {
++    VMSD_PROFILE_CONFIG Config;
++    VMSD_AXIS_STATE X;
++    VMSD_AXIS_STATE Y;
++    BOOLEAN Active;
++} VMSD_PROFILE_STATE;
++
++static LONG
++VmsdProfileClampLong(
++    _In_ LONG Value,
++    _In_ LONG Minimum,
++    _In_ LONG Maximum
++    )
++{
++    if (Value < Minimum) {
++        return Minimum;
++    }
++    if (Value > Maximum) {
++        return Maximum;
++    }
++
++    return Value;
++}
++
++static ULONG
++VmsdProfileClampUlong(
++    _In_ ULONG Value,
++    _In_ ULONG Minimum,
++    _In_ ULONG Maximum
++    )
++{
++    if (Value < Minimum) {
++        return Minimum;
++    }
++    if (Value > Maximum) {
++        return Maximum;
++    }
++
++    return Value;
++}
++
++VOID
++VmsdProfileInitialize(
++    _Out_ VMSD_PROFILE_STATE *Profile
++    )
++{
++    RtlZeroMemory(Profile, sizeof(*Profile));
++
++    Profile->Config.GainQ16 = VMSD_PROFILE_GAIN_DEFAULT;
++    Profile->Config.EaseInTicks = VMSD_PROFILE_EASEIN_DEFAULT;
++    Profile->Config.MaxPerTick = VMSD_PROFILE_MAXSTEP_DEFAULT;
++}
++
++VOID
++VmsdProfileSetConfig(
++    _Inout_ VMSD_PROFILE_STATE *Profile,
++    _In_ ULONG GainQ16,
++    _In_ ULONG EaseInTicks,
++    _In_ LONG MaxPerTick
++    )
++{
++    Profile->Config.GainQ16 = VmsdProfileClampUlong(
++        GainQ16,
++        VMSD_PROFILE_GAIN_MIN,
++        VMSD_PROFILE_GAIN_MAX
++        );
++    Profile->Config.EaseInTicks = VmsdProfileClampUlong(
++        EaseInTicks,
++        VMSD_PROFILE_EASEIN_MIN,
++        VMSD_PROFILE_EASEIN_MAX
++        );
++    Profile->Config.MaxPerTick = VmsdProfileClampLong(
++        MaxPerTick,
++        VMSD_PROFILE_MAXSTEP_MIN,
++        VMSD_PROFILE_MAXSTEP_MAX
++        );
++}
++
++static VOID
++VmsdProfileResetAxis(
++    _Out_ VMSD_AXIS_STATE *Axis,
++    _In_ LONG Remaining
++    )
++{
++    Axis->Remaining = Remaining;
++    Axis->AccumQ16 = 0;
++    Axis->Ticks = 0;
++}
++
++VOID
++VmsdProfileStart(
++    _Inout_ VMSD_PROFILE_STATE *Profile,
++    _In_ LONG DeltaX,
++    _In_ LONG DeltaY
++    )
++{
++    VmsdProfileResetAxis(&Profile->X, DeltaX);
++    VmsdProfileResetAxis(&Profile->Y, DeltaY);
++
++    Profile->Active = (DeltaX != 0 || DeltaY != 0);
++}
++
++static LONG
++VmsdProfileStepAxis(
++    _Inout_ VMSD_AXIS_STATE *Axis,
++    _In_ const VMSD_PROFILE_CONFIG *Config
++    )
++{
++    LONGLONG velocityQ16;
++    LONGLONG limitQ16;
++    LONGLONG rampQ16;
++    LONG step;
++
++    if (Axis->Remaining == 0) {
++        Axis->AccumQ16 = 0;
++        return 0;
++    }
++
++    velocityQ16 = (LONGLONG)Axis->Remaining * (LONGLONG)Config->GainQ16;
++
++    /* Ease-in: rampa lineal durante los primeros EaseInTicks. */
++    if (Config->EaseInTicks != 0 &&
++        Axis->Ticks < Config->EaseInTicks) {
++        rampQ16 = (((LONGLONG)Axis->Ticks + 1) << 16) /
++                  (LONGLONG)Config->EaseInTicks;
++        if (rampQ16 < 1) {
++            rampQ16 = 1;
++        }
++        velocityQ16 = (velocityQ16 * rampQ16) / 65536;
++    }
++
++    /* Tope de velocidad en cuentas por reporte. */
++    limitQ16 = (LONGLONG)Config->MaxPerTick << 16;
++    if (limitQ16 <= 0) {
++        limitQ16 = 65536;
++    }
++    if (velocityQ16 > limitQ16) {
++        velocityQ16 = limitQ16;
++    } else if (velocityQ16 < -limitQ16) {
++        velocityQ16 = -limitQ16;
++    }
++
++    Axis->AccumQ16 += velocityQ16;
++
++    step = (LONG)(Axis->AccumQ16 / 65536);
++    Axis->AccumQ16 -= (LONGLONG)step * 65536;
++
++    if (step > 0 && step > Axis->Remaining) {
++        step = Axis->Remaining;
++    } else if (step < 0 && step < Axis->Remaining) {
++        step = Axis->Remaining;
++    }
++
++    Axis->Remaining -= step;
++    Axis->Ticks++;
++
++    if (Axis->Remaining == 0) {
++        Axis->AccumQ16 = 0;
++    }
++
++    return step;
++}
++
++BOOLEAN
++VmsdProfileStep(
++    _Inout_ VMSD_PROFILE_STATE *Profile,
++    _Out_ LONG *StepX,
++    _Out_ LONG *StepY
++    )
++{
++    *StepX = VmsdProfileStepAxis(&Profile->X, &Profile->Config);
++    *StepY = VmsdProfileStepAxis(&Profile->Y, &Profile->Config);
++
++    if (Profile->X.Remaining == 0 && Profile->Y.Remaining == 0) {
++        Profile->Active = FALSE;
++    }
++
++    return Profile->Active;
++}
++
+ static NTSTATUS
+ VmsdMouclassInitialize(VOID)
+ {

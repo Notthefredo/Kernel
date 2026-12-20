@@ -1,0 +1,292 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -28,6 +28,9 @@ preambulo
+ 
+ #define VMSD_BATCH_IOCTL(function) \
+     CTL_CODE(FILE_DEVICE_UNKNOWN, (function), METHOD_BUFFERED, VMSD_IOCTL_ACCESS)
++
++#define IOCTL_VMSD_LANDING \
++    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x7FF, METHOD_BUFFERED, VMSD_IOCTL_ACCESS)
+ 
+ #pragma pack(push, 8)
+ 
+@@ -46,10 +49,25 @@ preambulo
+     ULONG ioctl;
+ } VMSD_HANDSHAKE, *PVMSD_HANDSHAKE;
+ 
++typedef struct _VMSD_LANDING_REPORT {
++    ULONG Tick;
++    ULONG LandedTick;
++    LONG ErrorX;
++    LONG ErrorY;
++    LONG Radius;
++    ULONG DwellMs;
++    ULONG EarlyTicks;
++    ULONG Flags;
++} VMSD_LANDING_REPORT, *PVMSD_LANDING_REPORT;
++
++#define VMSD_LANDING_FLAG_LANDED 0x00000001
++#define VMSD_LANDING_FLAG_EARLY 0x00000002
++
+ #pragma pack(pop)
+ 
+ C_ASSERT(sizeof(VMSD_REQUEST) == 40);
+ C_ASSERT(sizeof(VMSD_HANDSHAKE) == 12);
++C_ASSERT(sizeof(VMSD_LANDING_REPORT) == 32);
+ 
+ typedef struct _VMSD_MOUSE_QUEUE {
+     KSPIN_LOCK Lock;
+@@ -672,6 +690,11 @@ VmsdHandleLanding
+ }
+ 
+ static NTSTATUS
++VmsdHandleLanding(
++    _In_ PIRP Irp
++    );
++
++static NTSTATUS
+ VmsdDispatchDeviceControl(
+     _In_ PDEVICE_OBJECT DeviceObject,
+     _In_ PIRP Irp
+@@ -696,6 +719,12 @@ VmsdDispatchDeviceControl
+                VMSD_BATCH_IOCTL(g_SessionFunction)) {
+         status = VmsdHandleBatch(Irp, &bytesRead);
+         information = bytesRead;
++    } else if (irpSp->Parameters.DeviceIoControl.IoControlCode ==
++               IOCTL_VMSD_LANDING) {
++        status = VmsdHandleLanding(Irp);
++        if (NT_SUCCESS(status)) {
++            information = (ULONG_PTR)sizeof(VMSD_LANDING_REPORT);
++        }
+     } else {
+         status = STATUS_INVALID_DEVICE_REQUEST;
+     }
+@@ -2289,6 +2318,220 @@ VmsdLandingAbs
+     }
+ }
+ 
++/*
++ * Reporte de aterrizaje.
++ *
++ * El driver no clickea: expone el tick, el error actual y el tick en que el
++ * error bajo el radio. El servicio espera DwellMs (40-120 ms, distinto en
++ * cada disparo) y clickea; en 1 de 10 disparos arranca EarlyTicks (1-2)
++ * ticks antes de llegar.
++ */
++
++#define VMSD_LANDING_RADIUS 3
++#define VMSD_LANDING_EARLY_PERCENT 10
++#define VMSD_LANDING_EARLY_MIN_TICKS 1
++#define VMSD_LANDING_EARLY_MAX_TICKS 2
++#define VMSD_LANDING_DWELL_MIN_MS 40
++#define VMSD_LANDING_DWELL_MAX_MS 120
++
++typedef struct _VMSD_LANDING_CONFIG {
++    LONG Radius;
++    ULONG EarlyPercent;
++    ULONG EarlyMinTicks;
++    ULONG EarlyMaxTicks;
++    ULONG DwellMinMs;
++    ULONG DwellMaxMs;
++} VMSD_LANDING_CONFIG;
++
++typedef struct _VMSD_LANDING_STATE {
++    ULONG Seed;
++    ULONG Tick;
++    ULONG LandedTick;
++    LONG ErrorX;
++    LONG ErrorY;
++    ULONG DwellMs;
++    ULONG EarlyTicks;
++    BOOLEAN Landed;
++} VMSD_LANDING_STATE;
++
++typedef struct _VMSD_LANDING {
++    VMSD_LANDING_CONFIG Config;
++    VMSD_LANDING_STATE State;
++} VMSD_LANDING;
++
++static VMSD_LANDING g_Landing;
++
++static LONG
++VmsdLandingAbs(
++    _In_ LONG Value
++    )
++{
++    return (Value < 0) ? -Value : Value;
++}
++
++static ULONG
++VmsdLandingRandom(
++    _Inout_ PULONG Seed
++    )
++{
++    ULONG value;
++
++    value = *Seed;
++    if (value == 0) {
++        value = 0xC2B2AE35;
++    }
++
++    value ^= value << 13;
++    value ^= value >> 17;
++    value ^= value << 5;
++
++    *Seed = value;
++    return value;
++}
++
++static ULONG
++VmsdLandingRange(
++    _Inout_ PULONG Seed,
++    _In_ ULONG Minimum,
++    _In_ ULONG Maximum
++    )
++{
++    if (Maximum <= Minimum) {
++        return Minimum;
++    }
++
++    return Minimum + (VmsdLandingRandom(Seed) % (Maximum - Minimum + 1));
++}
++
++VOID
++VmsdLandingInitialize(
++    _Out_ VMSD_LANDING *Landing
++    )
++{
++    LARGE_INTEGER counter;
++
++    RtlZeroMemory(Landing, sizeof(*Landing));
++
++    Landing->Config.Radius = VMSD_LANDING_RADIUS;
++    Landing->Config.EarlyPercent = VMSD_LANDING_EARLY_PERCENT;
++    Landing->Config.EarlyMinTicks = VMSD_LANDING_EARLY_MIN_TICKS;
++    Landing->Config.EarlyMaxTicks = VMSD_LANDING_EARLY_MAX_TICKS;
++    Landing->Config.DwellMinMs = VMSD_LANDING_DWELL_MIN_MS;
++    Landing->Config.DwellMaxMs = VMSD_LANDING_DWELL_MAX_MS;
++
++    counter = KeQueryPerformanceCounter(NULL);
++    Landing->State.Seed = counter.LowPart ^ 0xC2B2AE35;
++    if (Landing->State.Seed == 0) {
++        Landing->State.Seed = 0xC2B2AE35;
++    }
++}
++
++VOID
++VmsdLandingBegin(
++    _Inout_ VMSD_LANDING *Landing
++    )
++{
++    Landing->State.Tick = 0;
++    Landing->State.LandedTick = 0;
++    Landing->State.ErrorX = 0;
++    Landing->State.ErrorY = 0;
++    Landing->State.Landed = FALSE;
++
++    Landing->State.DwellMs = VmsdLandingRange(
++        &Landing->State.Seed,
++        Landing->Config.DwellMinMs,
++        Landing->Config.DwellMaxMs
++        );
++
++    if ((VmsdLandingRandom(&Landing->State.Seed) % 100) <
++        Landing->Config.EarlyPercent) {
++        Landing->State.EarlyTicks = VmsdLandingRange(
++            &Landing->State.Seed,
++            Landing->Config.EarlyMinTicks,
++            Landing->Config.EarlyMaxTicks
++            );
++    } else {
++        Landing->State.EarlyTicks = 0;
++    }
++}
++
++VOID
++VmsdLandingUpdate(
++    _Inout_ VMSD_LANDING *Landing,
++    _In_ LONG ErrorX,
++    _In_ LONG ErrorY
++    )
++{
++    Landing->State.Tick++;
++    Landing->State.ErrorX = ErrorX;
++    Landing->State.ErrorY = ErrorY;
++
++    if (!Landing->State.Landed &&
++        VmsdLandingAbs(ErrorX) <= Landing->Config.Radius &&
++        VmsdLandingAbs(ErrorY) <= Landing->Config.Radius) {
++        Landing->State.Landed = TRUE;
++        Landing->State.LandedTick = Landing->State.Tick;
++    }
++}
++
++static VOID
++VmsdLandingFill(
++    _In_ const VMSD_LANDING *Landing,
++    _Out_ PVMSD_LANDING_REPORT Report
++    )
++{
++    LONG margin;
++    ULONG flags = 0;
++
++    RtlZeroMemory(Report, sizeof(*Report));
++
++    Report->Tick = Landing->State.Tick;
++    Report->LandedTick = Landing->State.LandedTick;
++    Report->ErrorX = Landing->State.ErrorX;
++    Report->ErrorY = Landing->State.ErrorY;
++    Report->Radius = Landing->Config.Radius;
++    Report->DwellMs = Landing->State.DwellMs;
++    Report->EarlyTicks = Landing->State.EarlyTicks;
++
++    if (Landing->State.Landed) {
++        flags |= VMSD_LANDING_FLAG_LANDED;
++    }
++
++    margin = Landing->Config.Radius + (LONG)Landing->State.EarlyTicks;
++    if (Landing->State.EarlyTicks != 0 &&
++        VmsdLandingAbs(Landing->State.ErrorX) <= margin &&
++        VmsdLandingAbs(Landing->State.ErrorY) <= margin) {
++        flags |= VMSD_LANDING_FLAG_EARLY;
++    }
++
++    Report->Flags = flags;
++}
++
++static NTSTATUS
++VmsdHandleLanding(
++    _In_ PIRP Irp
++    )
++{
++    PIO_STACK_LOCATION irpSp;
++    PVOID systemBuffer;
++
++    irpSp = IoGetCurrentIrpStackLocation(Irp);
++
++    if (irpSp->Parameters.DeviceIoControl.OutputBufferLength <
++        sizeof(VMSD_LANDING_REPORT)) {
++        return STATUS_BUFFER_TOO_SMALL;
++    }
++
++    systemBuffer = Irp->AssociatedIrp.SystemBuffer;
++    if (systemBuffer == NULL) {
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++
++    VmsdLandingFill(&g_Landing, (PVMSD_LANDING_REPORT)systemBuffer);
++
++    return STATUS_SUCCESS;
++}
++
+ static NTSTATUS
+ VmsdMouclassInitialize(VOID)
+ {
+@@ -2476,6 +2719,7 @@ DriverEntry
+ 
+     VmsdMouseQueueInitialize();
+     VmsdMouseTimerInitialize();
++    VmsdLandingInitialize(&g_Landing);
+     (VOID)VmsdMouclassInitialize();
+ 
+     return STATUS_SUCCESS;

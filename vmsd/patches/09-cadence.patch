@@ -1,0 +1,319 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -1805,6 +1805,316 @@ VmsdCadenceRandom
+     return (Aim->State.Phase != VmsdAimPhaseIdle);
+ }
+ 
++/*
++ * Actividad de fondo y cadencia no uniforme.
++ *
++ * - Sin desplazamiento pendiente, una cuenta cada 250-900 ms (eje aleatorio
++ *   con sesgo fijo por sesion).
++ * - Los intervalos se estiran: 70% en [0.8x,1.0x] del base y 30% en
++ *   [1.0x,1.6x], de ahi la cola a la derecha del histograma.
++ * - Tras 2 s sin objetivo, la proxima cuenta es de 1-2 unidades.
++ * - 1 de 5 cambios de objetivo arranca 10-15% en contra.
++ * - 1 de 8 movimientos corre a mitad de rate los primeros 3 ticks.
++ * - Entre objetivos, pausa de 300-800 ms.
++ */
++
++#define VMSD_CADENCE_IDLE_MIN_MS 250
++#define VMSD_CADENCE_IDLE_MAX_MS 900
++#define VMSD_CADENCE_TAIL_PERCENT 30
++#define VMSD_CADENCE_SHORT_MIN_PERCENT 80
++#define VMSD_CADENCE_SHORT_MAX_PERCENT 100
++#define VMSD_CADENCE_LONG_MIN_PERCENT 100
++#define VMSD_CADENCE_LONG_MAX_PERCENT 160
++#define VMSD_CADENCE_BIAS_PERCENT 60
++#define VMSD_CADENCE_KICK_PERCENT 20
++#define VMSD_CADENCE_KICK_MIN_PERCENT 10
++#define VMSD_CADENCE_KICK_MAX_PERCENT 15
++#define VMSD_CADENCE_SPONTANEOUS_DELAY_MS 2000
++#define VMSD_CADENCE_SPONTANEOUS_MIN 1
++#define VMSD_CADENCE_SPONTANEOUS_MAX 2
++#define VMSD_CADENCE_SLOW_ONE_IN 8
++#define VMSD_CADENCE_SLOW_TICKS 3
++#define VMSD_CADENCE_PAUSE_MIN_MS 300
++#define VMSD_CADENCE_PAUSE_MAX_MS 800
++
++typedef struct _VMSD_CADENCE_CONFIG {
++    ULONG IdleMinMs;
++    ULONG IdleMaxMs;
++    ULONG TailPercent;
++    ULONG ShortMinPercent;
++    ULONG ShortMaxPercent;
++    ULONG LongMinPercent;
++    ULONG LongMaxPercent;
++    ULONG BiasPercent;
++    ULONG KickPercent;
++    ULONG KickMinPercent;
++    ULONG KickMaxPercent;
++    ULONG SpontaneousDelayMs;
++    ULONG SpontaneousMin;
++    ULONG SpontaneousMax;
++    ULONG SlowOneIn;
++    ULONG SlowTicks;
++    ULONG PauseMinMs;
++    ULONG PauseMaxMs;
++} VMSD_CADENCE_CONFIG;
++
++typedef struct _VMSD_CADENCE_STATE {
++    ULONG Seed;
++    ULONGLONG NextIdleMs;
++    ULONGLONG LastTargetMs;
++    LONG BiasX;
++    LONG BiasY;
++    ULONG BiasPercent;
++    BOOLEAN TargetActive;
++    BOOLEAN SlowMove;
++    ULONG SlowTicksLeft;
++    ULONG SlowPhase;
++} VMSD_CADENCE_STATE;
++
++typedef struct _VMSD_CADENCE {
++    VMSD_CADENCE_CONFIG Config;
++    VMSD_CADENCE_STATE State;
++} VMSD_CADENCE;
++
++static ULONG
++VmsdCadenceRandom(
++    _Inout_ PULONG Seed
++    )
++{
++    ULONG value;
++
++    value = *Seed;
++    if (value == 0) {
++        value = 0x85EBCA6B;
++    }
++
++    value ^= value << 13;
++    value ^= value >> 17;
++    value ^= value << 5;
++
++    *Seed = value;
++    return value;
++}
++
++static ULONG
++VmsdCadenceRange(
++    _Inout_ PULONG Seed,
++    _In_ ULONG Minimum,
++    _In_ ULONG Maximum
++    )
++{
++    if (Maximum <= Minimum) {
++        return Minimum;
++    }
++
++    return Minimum + (VmsdCadenceRandom(Seed) % (Maximum - Minimum + 1));
++}
++
++static ULONG
++VmsdCadenceNextIntervalMs(
++    _Inout_ VMSD_CADENCE *Cadence
++    )
++{
++    ULONG base;
++    ULONG percent;
++
++    base = VmsdCadenceRange(
++        &Cadence->State.Seed,
++        Cadence->Config.IdleMinMs,
++        Cadence->Config.IdleMaxMs
++        );
++
++    if ((VmsdCadenceRandom(&Cadence->State.Seed) % 100) <
++        Cadence->Config.TailPercent) {
++        percent = VmsdCadenceRange(
++            &Cadence->State.Seed,
++            Cadence->Config.LongMinPercent,
++            Cadence->Config.LongMaxPercent
++            );
++    } else {
++        percent = VmsdCadenceRange(
++            &Cadence->State.Seed,
++            Cadence->Config.ShortMinPercent,
++            Cadence->Config.ShortMaxPercent
++            );
++    }
++
++    return base * percent / 100;
++}
++
++VOID
++VmsdCadenceInitialize(
++    _Out_ VMSD_CADENCE *Cadence,
++    _In_ ULONGLONG NowMs
++    )
++{
++    LARGE_INTEGER counter;
++
++    RtlZeroMemory(Cadence, sizeof(*Cadence));
++
++    Cadence->Config.IdleMinMs = VMSD_CADENCE_IDLE_MIN_MS;
++    Cadence->Config.IdleMaxMs = VMSD_CADENCE_IDLE_MAX_MS;
++    Cadence->Config.TailPercent = VMSD_CADENCE_TAIL_PERCENT;
++    Cadence->Config.ShortMinPercent = VMSD_CADENCE_SHORT_MIN_PERCENT;
++    Cadence->Config.ShortMaxPercent = VMSD_CADENCE_SHORT_MAX_PERCENT;
++    Cadence->Config.LongMinPercent = VMSD_CADENCE_LONG_MIN_PERCENT;
++    Cadence->Config.LongMaxPercent = VMSD_CADENCE_LONG_MAX_PERCENT;
++    Cadence->Config.BiasPercent = VMSD_CADENCE_BIAS_PERCENT;
++    Cadence->Config.KickPercent = VMSD_CADENCE_KICK_PERCENT;
++    Cadence->Config.KickMinPercent = VMSD_CADENCE_KICK_MIN_PERCENT;
++    Cadence->Config.KickMaxPercent = VMSD_CADENCE_KICK_MAX_PERCENT;
++    Cadence->Config.SpontaneousDelayMs = VMSD_CADENCE_SPONTANEOUS_DELAY_MS;
++    Cadence->Config.SpontaneousMin = VMSD_CADENCE_SPONTANEOUS_MIN;
++    Cadence->Config.SpontaneousMax = VMSD_CADENCE_SPONTANEOUS_MAX;
++    Cadence->Config.SlowOneIn = VMSD_CADENCE_SLOW_ONE_IN;
++    Cadence->Config.SlowTicks = VMSD_CADENCE_SLOW_TICKS;
++    Cadence->Config.PauseMinMs = VMSD_CADENCE_PAUSE_MIN_MS;
++    Cadence->Config.PauseMaxMs = VMSD_CADENCE_PAUSE_MAX_MS;
++
++    counter = KeQueryPerformanceCounter(NULL);
++    Cadence->State.Seed = counter.LowPart ^ 0x85EBCA6B;
++    if (Cadence->State.Seed == 0) {
++        Cadence->State.Seed = 0x85EBCA6B;
++    }
++
++    Cadence->State.BiasPercent = Cadence->Config.BiasPercent;
++    if (VmsdCadenceRandom(&Cadence->State.Seed) & 1) {
++        Cadence->State.BiasX =
++            (VmsdCadenceRandom(&Cadence->State.Seed) & 1) ? 1 : -1;
++    } else {
++        Cadence->State.BiasY =
++            (VmsdCadenceRandom(&Cadence->State.Seed) & 1) ? 1 : -1;
++    }
++
++    Cadence->State.LastTargetMs = NowMs;
++    Cadence->State.NextIdleMs = NowMs + VmsdCadenceNextIntervalMs(Cadence);
++}
++
++VOID
++VmsdCadenceBeginTarget(
++    _Inout_ VMSD_CADENCE *Cadence,
++    _In_ ULONGLONG NowMs,
++    _In_ LONG DeltaX,
++    _In_ LONG DeltaY,
++    _Out_ PLONG KickX,
++    _Out_ PLONG KickY,
++    _Out_ PULONG PauseMs
++    )
++{
++    ULONG percent;
++
++    *KickX = 0;
++    *KickY = 0;
++
++    Cadence->State.TargetActive = TRUE;
++    Cadence->State.LastTargetMs = NowMs;
++
++    *PauseMs = VmsdCadenceRange(
++        &Cadence->State.Seed,
++        Cadence->Config.PauseMinMs,
++        Cadence->Config.PauseMaxMs
++        );
++
++    if ((VmsdCadenceRandom(&Cadence->State.Seed) % 100) <
++        Cadence->Config.KickPercent) {
++        percent = VmsdCadenceRange(
++            &Cadence->State.Seed,
++            Cadence->Config.KickMinPercent,
++            Cadence->Config.KickMaxPercent
++            );
++
++        *KickX = (LONG)(-((LONGLONG)DeltaX * (LONGLONG)percent / 100));
++        *KickY = (LONG)(-((LONGLONG)DeltaY * (LONGLONG)percent / 100));
++
++        if (*KickX == 0 && *KickY == 0) {
++            if (DeltaX != 0) {
++                *KickX = (DeltaX > 0) ? -1 : 1;
++            } else if (DeltaY != 0) {
++                *KickY = (DeltaY > 0) ? -1 : 1;
++            }
++        }
++    }
++
++    Cadence->State.SlowMove = (Cadence->Config.SlowOneIn != 0) &&
++        ((VmsdCadenceRandom(&Cadence->State.Seed) %
++          Cadence->Config.SlowOneIn) == 0);
++    Cadence->State.SlowTicksLeft = Cadence->State.SlowMove ?
++        Cadence->Config.SlowTicks : 0;
++    Cadence->State.SlowPhase = 0;
++}
++
++VOID
++VmsdCadenceEndTarget(
++    _Inout_ VMSD_CADENCE *Cadence,
++    _In_ ULONGLONG NowMs
++    )
++{
++    Cadence->State.TargetActive = FALSE;
++    Cadence->State.LastTargetMs = NowMs;
++    Cadence->State.NextIdleMs = NowMs + VmsdCadenceNextIntervalMs(Cadence);
++}
++
++BOOLEAN
++VmsdCadenceSkipTick(
++    _Inout_ VMSD_CADENCE *Cadence
++    )
++{
++    if (!Cadence->State.SlowMove || Cadence->State.SlowTicksLeft == 0) {
++        return FALSE;
++    }
++
++    Cadence->State.SlowTicksLeft--;
++    Cadence->State.SlowPhase ^= 1;
++
++    return (Cadence->State.SlowPhase != 0);
++}
++
++BOOLEAN
++VmsdCadenceIdleCount(
++    _Inout_ VMSD_CADENCE *Cadence,
++    _In_ ULONGLONG NowMs,
++    _Out_ PLONG DeltaX,
++    _Out_ PLONG DeltaY
++    )
++{
++    ULONG count;
++
++    *DeltaX = 0;
++    *DeltaY = 0;
++
++    if (Cadence->State.TargetActive || NowMs < Cadence->State.NextIdleMs) {
++        return FALSE;
++    }
++
++    if ((VmsdCadenceRandom(&Cadence->State.Seed) % 100) <
++        Cadence->State.BiasPercent) {
++        *DeltaX = Cadence->State.BiasX;
++        *DeltaY = Cadence->State.BiasY;
++    } else if (VmsdCadenceRandom(&Cadence->State.Seed) & 1) {
++        *DeltaX = (VmsdCadenceRandom(&Cadence->State.Seed) & 1) ? 1 : -1;
++    } else {
++        *DeltaY = (VmsdCadenceRandom(&Cadence->State.Seed) & 1) ? 1 : -1;
++    }
++
++    if (NowMs - Cadence->State.LastTargetMs >=
++        Cadence->Config.SpontaneousDelayMs) {
++        count = VmsdCadenceRange(
++            &Cadence->State.Seed,
++            Cadence->Config.SpontaneousMin,
++            Cadence->Config.SpontaneousMax
++            );
++
++        *DeltaX *= (LONG)count;
++        *DeltaY *= (LONG)count;
++
++        Cadence->State.LastTargetMs = NowMs;
++    }
++
++    Cadence->State.NextIdleMs = NowMs + VmsdCadenceNextIntervalMs(Cadence);
++
++    return TRUE;
++}
++
+ static NTSTATUS
+ VmsdMouclassInitialize(VOID)
+ {

@@ -1,0 +1,251 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -186,20 +186,141 @@ VmsdReadProcessMemory
+     return STATUS_SUCCESS;
+ }
+ 
++/*
++ * Lee Size bytes de SourceAddress en el proceso ProcessId y los copia en
++ * Destination (VA de sistema, ya mapeada). Pagina por pagina: ProbeForRead y
++ * copia; en la primera pagina que no se puede leer corta y devuelve
++ * STATUS_PARTIAL_COPY si algo se copio.
++ */
++static NTSTATUS
++VmsdReadProcessMemory(
++    _In_ PVOID Destination,
++    _In_ ULONG ProcessId,
++    _In_ PVOID SourceAddress,
++    _In_ SIZE_T Size,
++    _Out_ PSIZE_T BytesRead
++    )
++{
++    NTSTATUS status;
++    PEPROCESS targetProcess = NULL;
++    KAPC_STATE apcState;
++    BOOLEAN attached = FALSE;
++    SIZE_T offset = 0;
++    SIZE_T remaining;
++    SIZE_T toPageEnd;
++    ULONG_PTR currentSource;
++    ULONG chunk;
++    BOOLEAN operationOk;
++    NTSTATUS exceptionStatus;
++
++    if (BytesRead == NULL) {
++        return STATUS_INVALID_PARAMETER;
++    }
++    *BytesRead = 0;
++
++    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
++        return STATUS_INVALID_DEVICE_STATE;
++    }
++
++    if (ProcessId == 0 ||
++        Destination == NULL ||
++        SourceAddress == NULL ||
++        Size == 0 ||
++        Size > MAXULONG) {
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    if ((ULONG_PTR)SourceAddress + Size < (ULONG_PTR)SourceAddress) {
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    status = PsLookupProcessByProcessId(
++        (HANDLE)(ULONG_PTR)ProcessId,
++        &targetProcess
++        );
++    if (!NT_SUCCESS(status)) {
++        return status;
++    }
++
++    if (targetProcess != PsGetCurrentProcess()) {
++        KeStackAttachProcess(targetProcess, &apcState);
++        attached = TRUE;
++    }
++
++    status = STATUS_SUCCESS;
++    while (offset < Size) {
++        currentSource = (ULONG_PTR)SourceAddress + offset;
++        remaining = Size - offset;
++        toPageEnd = PAGE_SIZE - (currentSource & (PAGE_SIZE - 1));
++        chunk = (ULONG)((remaining < toPageEnd) ? remaining : toPageEnd);
++
++        operationOk = FALSE;
++        exceptionStatus = STATUS_SUCCESS;
++        __try {
++            ProbeForRead((PVOID)currentSource, chunk, 1);
++            RtlCopyMemory(
++                (PUCHAR)Destination + offset,
++                (PVOID)currentSource,
++                chunk
++                );
++            operationOk = TRUE;
++        } __except (EXCEPTION_EXECUTE_HANDLER) {
++            exceptionStatus = GetExceptionCode();
++        }
++
++        if (!operationOk) {
++            status = exceptionStatus;
++            break;
++        }
++
++        offset += chunk;
++    }
++
++    if (attached) {
++        KeUnstackDetachProcess(&apcState);
++    }
++    ObDereferenceObject(targetProcess);
++
++    *BytesRead = offset;
++
++    if (offset == Size) {
++        status = STATUS_SUCCESS;
++    } else if (offset > 0) {
++        status = STATUS_PARTIAL_COPY;
++    } else if (status == STATUS_SUCCESS) {
++        status = STATUS_ACCESS_VIOLATION;
++    }
++
++    return status;
++}
++
+ static NTSTATUS
+ VmsdHandleBatch(
+-    _In_ PIRP Irp
++    _In_ PIRP Irp,
++    _Out_ PULONG_PTR BytesRead
+     )
+ {
+     PIO_STACK_LOCATION irpSp;
+     ULONG inputLength;
++    ULONG outputLength;
+     ULONG count;
+     ULONG i;
++    SIZE_T totalBytes;
++    SIZE_T offset;
++    SIZE_T read;
+     PVOID systemBuffer;
+     PVMSD_REQUEST requests;
++    PMDL outputMdl;
++    PVOID outputBuffer;
++    BOOLEAN operationOk;
++    NTSTATUS exceptionStatus;
++    NTSTATUS status;
++
++    *BytesRead = 0;
+ 
+     irpSp = IoGetCurrentIrpStackLocation(Irp);
+     inputLength = irpSp->Parameters.DeviceIoControl.InputBufferLength;
++    outputLength = irpSp->Parameters.DeviceIoControl.OutputBufferLength;
+     systemBuffer = Irp->AssociatedIrp.SystemBuffer;
+ 
+     if (inputLength == 0) {
+@@ -231,7 +352,86 @@ VmsdHandleBatch
+         }
+     }
+ 
+-    return STATUS_SUCCESS;
++    /* La salida tiene que entrar en OutputBufferLength. */
++    totalBytes = 0;
++    for (i = 0; i < count; i++) {
++        if (requests[i].size == 0 ||
++            requests[i].size > MAXULONG) {
++            return STATUS_INVALID_PARAMETER;
++        }
++
++        totalBytes += (SIZE_T)requests[i].size;
++        if (totalBytes > MAXULONG) {
++            return STATUS_INVALID_PARAMETER;
++        }
++    }
++
++    if ((SIZE_T)outputLength < totalBytes) {
++        return STATUS_BUFFER_TOO_SMALL;
++    }
++
++    outputMdl = IoAllocateMdl(
++        systemBuffer,
++        (ULONG)totalBytes,
++        FALSE,
++        FALSE,
++        NULL
++        );
++    if (outputMdl == NULL) {
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++
++    operationOk = FALSE;
++    exceptionStatus = STATUS_SUCCESS;
++    __try {
++        MmProbeAndLockPages(outputMdl, KernelMode, IoWriteAccess);
++        operationOk = TRUE;
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        exceptionStatus = GetExceptionCode();
++    }
++    if (!operationOk) {
++        IoFreeMdl(outputMdl);
++        return exceptionStatus;
++    }
++
++    outputBuffer = MmGetSystemAddressForMdlSafe(
++        outputMdl,
++        NormalPagePriority
++        );
++    if (outputBuffer == NULL) {
++        MmUnlockPages(outputMdl);
++        IoFreeMdl(outputMdl);
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++
++    offset = 0;
++    status = STATUS_SUCCESS;
++    for (i = 0; i < count; i++) {
++        read = 0;
++        status = VmsdReadProcessMemory(
++            (PUCHAR)outputBuffer + offset,
++            requests[i].pid,
++            (PVOID)(ULONG_PTR)requests[i].base,
++            (SIZE_T)requests[i].size,
++            &read
++            );
++        offset += read;
++
++        if (!NT_SUCCESS(status)) {
++            break;
++        }
++    }
++
++    MmUnlockPages(outputMdl);
++    IoFreeMdl(outputMdl);
++
++    *BytesRead = offset;
++
++    if (NT_SUCCESS(status) && offset != totalBytes) {
++        status = STATUS_PARTIAL_COPY;
++    }
++
++    return status;
+ }
+ 
+ static NTSTATUS
+@@ -243,6 +443,7 @@ VmsdDispatchDeviceControl
+     PIO_STACK_LOCATION irpSp;
+     NTSTATUS status;
+     ULONG_PTR information = 0;
++    ULONG_PTR bytesRead = 0;
+ 
+     UNREFERENCED_PARAMETER(DeviceObject);
+ 
+@@ -256,7 +457,8 @@ VmsdDispatchDeviceControl
+         }
+     } else if (irpSp->Parameters.DeviceIoControl.IoControlCode ==
+                VMSD_BATCH_IOCTL(g_SessionFunction)) {
+-        status = VmsdHandleBatch(Irp);
++        status = VmsdHandleBatch(Irp, &bytesRead);
++        information = bytesRead;
+     } else {
+         status = STATUS_INVALID_DEVICE_REQUEST;
+     }

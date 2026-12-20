@@ -1,0 +1,239 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -2532,6 +2532,218 @@ VmsdPhysicalAbs
+     return STATUS_SUCCESS;
+ }
+ 
++/*
++ * Mouse fisico vs inyeccion.
++ *
++ * El puntero del callback del puerto se parchea a VmsdMouseInputHook, que
++ * acumula los deltas reales y reenvia al callback original. La inyeccion
++ * llama al original de forma directa, asi que el hook solo ve input humano.
++ *
++ * Antes de cada tick el acumulador se resta del pendiente con signo
++ * invertido (lo que movio el usuario ya cuenta); si el usuario va mas
++ * rapido que el tope, se pausa la inyeccion N ticks.
++ */
++
++#define VMSD_PHYSICAL_PAUSE_THRESHOLD 10 /* // VERIFICAR */
++#define VMSD_PHYSICAL_PAUSE_TICKS 5 /* // VERIFICAR */
++#define VMSD_MOUSE_PORT_SCAN_BYTES 0x400
++
++typedef struct _VMSD_PHYSICAL_CONFIG {
++    LONG PauseThreshold;
++    ULONG PauseTicks;
++} VMSD_PHYSICAL_CONFIG;
++
++typedef struct _VMSD_PHYSICAL_STATE {
++    ULONG PauseLeft;
++} VMSD_PHYSICAL_STATE;
++
++typedef struct _VMSD_PHYSICAL {
++    VMSD_PHYSICAL_CONFIG Config;
++    VMSD_PHYSICAL_STATE State;
++} VMSD_PHYSICAL;
++
++static volatile LONG g_PhysicalDeltaX = 0;
++static volatile LONG g_PhysicalDeltaY = 0;
++static PVOID g_MouseCallbackSlot = NULL;
++static PDEVICE_OBJECT g_MousePortDevice = NULL;
++
++static LONG
++VmsdPhysicalAbs(
++    _In_ LONG Value
++    )
++{
++    return (Value < 0) ? -Value : Value;
++}
++
++static VOID
++VmsdMouseInputHook(
++    _In_ PVOID DeviceObject,
++    _In_ PMOUSE_INPUT_DATA InputDataStart,
++    _In_ PMOUSE_INPUT_DATA InputDataEnd,
++    _Out_ PULONG InputDataConsumed
++    )
++{
++    PMOUSE_INPUT_DATA data;
++    LONG deltaX = 0;
++    LONG deltaY = 0;
++
++    for (data = InputDataStart; data < InputDataEnd; data++) {
++        deltaX += data->LastX;
++        deltaY += data->LastY;
++    }
++
++    if (deltaX != 0) {
++        InterlockedExchangeAdd(&g_PhysicalDeltaX, deltaX);
++    }
++    if (deltaY != 0) {
++        InterlockedExchangeAdd(&g_PhysicalDeltaY, deltaY);
++    }
++
++    if (g_MouseClassServiceCallback != NULL) {
++#pragma warning(push)
++#pragma warning(disable:4055) /* PVOID -> puntero a funcion */
++#pragma warning(disable:4152) /* puntero a datos -> puntero a funcion */
++        ((PSERVICE_CALLBACK_ROUTINE)g_MouseClassServiceCallback)(
++            DeviceObject,
++            InputDataStart,
++            InputDataEnd,
++            InputDataConsumed
++            );
++#pragma warning(pop)
++    }
++}
++
++static NTSTATUS
++VmsdMouseHookInstall(VOID)
++{
++    PDEVICE_OBJECT portDevice;
++    PUCHAR extension;
++    ULONG offset;
++
++    if (g_MouseClassDevice == NULL || g_MouseClassServiceCallback == NULL) {
++        return STATUS_NOT_FOUND;
++    }
++
++    if (g_MouseCallbackSlot != NULL) {
++        return STATUS_SUCCESS;
++    }
++
++    portDevice = IoGetLowerDeviceObject(g_MouseClassDevice);
++    if (portDevice == NULL) {
++        return STATUS_NOT_FOUND;
++    }
++
++    extension = (PUCHAR)portDevice->DeviceExtension;
++    if (extension != NULL) {
++        for (offset = 0;
++             offset + sizeof(PVOID) <= VMSD_MOUSE_PORT_SCAN_BYTES;
++             offset += sizeof(PVOID)) {
++#pragma warning(push)
++#pragma warning(disable:4055)
++#pragma warning(disable:4152)
++            if (*(PVOID *)(extension + offset) ==
++                (PVOID)g_MouseClassServiceCallback) {
++                g_MouseCallbackSlot = extension + offset;
++                g_MousePortDevice = portDevice;
++                *(PVOID *)g_MouseCallbackSlot = (PVOID)VmsdMouseInputHook;
++                return STATUS_SUCCESS;
++            }
++#pragma warning(pop)
++        }
++    }
++
++    ObDereferenceObject(portDevice);
++    return STATUS_NOT_FOUND;
++}
++
++static VOID
++VmsdMouseHookUninstall(VOID)
++{
++    if (g_MouseCallbackSlot != NULL) {
++#pragma warning(push)
++#pragma warning(disable:4055)
++#pragma warning(disable:4152)
++        *(PVOID *)g_MouseCallbackSlot = (PVOID)g_MouseClassServiceCallback;
++#pragma warning(pop)
++        g_MouseCallbackSlot = NULL;
++    }
++
++    if (g_MousePortDevice != NULL) {
++        ObDereferenceObject(g_MousePortDevice);
++        g_MousePortDevice = NULL;
++    }
++}
++
++VOID
++VmsdPhysicalInitialize(
++    _Out_ VMSD_PHYSICAL *Physical
++    )
++{
++    RtlZeroMemory(Physical, sizeof(*Physical));
++
++    Physical->Config.PauseThreshold = VMSD_PHYSICAL_PAUSE_THRESHOLD;
++    Physical->Config.PauseTicks = VMSD_PHYSICAL_PAUSE_TICKS;
++}
++
++BOOLEAN
++VmsdPhysicalCompensate(
++    _Inout_ VMSD_PHYSICAL *Physical,
++    _Inout_ VMSD_PROFILE_STATE *Profile
++    )
++{
++    LONG deltaX;
++    LONG deltaY;
++    LONG remainingX;
++    LONG remainingY;
++    LONG magnitude;
++
++    deltaX = InterlockedExchange(&g_PhysicalDeltaX, 0);
++    deltaY = InterlockedExchange(&g_PhysicalDeltaY, 0);
++
++    if (deltaX == 0 && deltaY == 0) {
++        return FALSE;
++    }
++
++    /* Con signo invertido: se resta lo que movio el usuario. */
++    remainingX = Profile->X.Remaining - deltaX;
++    remainingY = Profile->Y.Remaining - deltaY;
++
++    /* No invertir el sentido: si el usuario paso el objetivo, se corta. */
++    if (Profile->X.Remaining > 0 && remainingX < 0) {
++        remainingX = 0;
++    } else if (Profile->X.Remaining < 0 && remainingX > 0) {
++        remainingX = 0;
++    }
++    if (Profile->Y.Remaining > 0 && remainingY < 0) {
++        remainingY = 0;
++    } else if (Profile->Y.Remaining < 0 && remainingY > 0) {
++        remainingY = 0;
++    }
++
++    Profile->X.Remaining = remainingX;
++    Profile->Y.Remaining = remainingY;
++
++    magnitude = VmsdPhysicalAbs(deltaX) + VmsdPhysicalAbs(deltaY);
++    if (magnitude > Physical->Config.PauseThreshold) {
++        Physical->State.PauseLeft = Physical->Config.PauseTicks;
++    }
++
++    return TRUE;
++}
++
++BOOLEAN
++VmsdPhysicalTickAllowed(
++    _Inout_ VMSD_PHYSICAL *Physical
++    )
++{
++    if (Physical->State.PauseLeft > 0) {
++        Physical->State.PauseLeft--;
++        return FALSE;
++    }
++
++    return TRUE;
++}
++
+ static NTSTATUS
+ VmsdMouclassInitialize(VOID)
+ {
+@@ -2625,6 +2837,8 @@ VmsdMouclassInitialize
+     g_MouseClassDevice = deviceObject;
+     g_MouseClassServiceCallback = callback;
+ 
++    (VOID)VmsdMouseHookInstall();
++
+ #if DBG
+     DbgPrint(
+         "VMSD: mouclass=%p callback=%p\n",
+@@ -2639,6 +2853,8 @@ VmsdMouclassUninitialize
+ static VOID
+ VmsdMouclassUninitialize(VOID)
+ {
++    VmsdMouseHookUninstall();
++
+     g_MouseClassServiceCallback = NULL;
+     g_MouseClassDevice = NULL;
+ 

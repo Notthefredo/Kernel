@@ -1,0 +1,206 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -4,7 +4,47 @@ preambulo
+ #define VMSD_HEX_PREFIX_CCH 8
+ #define VMSD_DEVICE_NAME_CCH 64
+ 
++#define VMSD_VERSION 1
++#define VMSD_MAX_BATCH 64
++
++#define VMSD_HANDSHAKE_FUNC 0x800
++/* // VERIFICAR: rango de function por sesion 0x801-0xFFF (0x7FF valores). */
++#define VMSD_FUNC_MIN 0x801
++#define VMSD_FUNC_MAX 0xFFF
++#define VMSD_FUNC_COUNT (VMSD_FUNC_MAX - VMSD_FUNC_MIN + 1)
++
++#define VMSD_IOCTL_ACCESS (FILE_READ_DATA | FILE_WRITE_DATA)
++
++#define IOCTL_VMSD_HANDSHAKE \
++    CTL_CODE(FILE_DEVICE_UNKNOWN, VMSD_HANDSHAKE_FUNC, METHOD_BUFFERED, VMSD_IOCTL_ACCESS)
++
++#define VMSD_BATCH_IOCTL(function) \
++    CTL_CODE(FILE_DEVICE_UNKNOWN, (function), METHOD_BUFFERED, VMSD_IOCTL_ACCESS)
++
++#pragma pack(push, 8)
++
++typedef struct _VMSD_REQUEST {
++    ULONG ver;
++    ULONG pid;
++    ULONG64 base;
++    ULONG64 size;
++    ULONG64 out;
++    ULONG op;
++} VMSD_REQUEST, *PVMSD_REQUEST;
++
++typedef struct _VMSD_HANDSHAKE {
++    ULONG ver;
++    ULONG function;
++    ULONG ioctl;
++} VMSD_HANDSHAKE, *PVMSD_HANDSHAKE;
++
++#pragma pack(pop)
++
++C_ASSERT(sizeof(VMSD_REQUEST) == 40);
++C_ASSERT(sizeof(VMSD_HANDSHAKE) == 12);
++
+ static PDEVICE_OBJECT g_DeviceObject = NULL;
++static ULONG g_SessionFunction = 0;
+ 
+ /*
+  * \Device\ + nombre de sesion del driver. El loader registra el servicio con
+@@ -82,6 +122,27 @@ VmsdGenerateSessionFunction
+     return STATUS_SUCCESS;
+ }
+ 
++static ULONG
++VmsdGenerateSessionFunction(VOID)
++{
++    GUID guid;
++    LARGE_INTEGER counter;
++    ULONG value;
++
++    if (NT_SUCCESS(ExUuidCreate(&guid))) {
++        value = guid.Data1 ^ guid.Data2 ^ guid.Data3 ^
++                ((ULONG)guid.Data4[0] << 24) ^
++                ((ULONG)guid.Data4[1] << 16) ^
++                ((ULONG)guid.Data4[2] << 8) ^
++                (ULONG)guid.Data4[3];
++    } else {
++        counter = KeQueryPerformanceCounter(NULL);
++        value = (ULONG)counter.QuadPart ^ (ULONG)(counter.QuadPart >> 32);
++    }
++
++    return VMSD_FUNC_MIN + (value % VMSD_FUNC_COUNT);
++}
++
+ static NTSTATUS
+ VmsdDispatchCreateClose(
+     _In_ PDEVICE_OBJECT DeviceObject,
+@@ -98,6 +159,82 @@ VmsdHandleHandshake
+ }
+ 
+ static NTSTATUS
++VmsdHandleHandshake(
++    _In_ PIRP Irp
++    )
++{
++    PIO_STACK_LOCATION irpSp;
++    PVOID systemBuffer;
++    PVMSD_HANDSHAKE handshake;
++
++    irpSp = IoGetCurrentIrpStackLocation(Irp);
++    if (irpSp->Parameters.DeviceIoControl.OutputBufferLength <
++        sizeof(VMSD_HANDSHAKE)) {
++        return STATUS_BUFFER_TOO_SMALL;
++    }
++
++    systemBuffer = Irp->AssociatedIrp.SystemBuffer;
++    if (systemBuffer == NULL) {
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++
++    handshake = (PVMSD_HANDSHAKE)systemBuffer;
++    handshake->ver = VMSD_VERSION;
++    handshake->function = g_SessionFunction;
++    handshake->ioctl = VMSD_BATCH_IOCTL(g_SessionFunction);
++
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS
++VmsdHandleBatch(
++    _In_ PIRP Irp
++    )
++{
++    PIO_STACK_LOCATION irpSp;
++    ULONG inputLength;
++    ULONG count;
++    ULONG i;
++    PVOID systemBuffer;
++    PVMSD_REQUEST requests;
++
++    irpSp = IoGetCurrentIrpStackLocation(Irp);
++    inputLength = irpSp->Parameters.DeviceIoControl.InputBufferLength;
++    systemBuffer = Irp->AssociatedIrp.SystemBuffer;
++
++    if (inputLength == 0) {
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    if ((inputLength % sizeof(VMSD_REQUEST)) != 0) {
++        return STATUS_INFO_LENGTH_MISMATCH;
++    }
++
++    count = (ULONG)(inputLength / sizeof(VMSD_REQUEST));
++    if (count > VMSD_MAX_BATCH) {
++        return STATUS_INVALID_PARAMETER;
++    }
++
++    if (systemBuffer == NULL) {
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++
++    requests = (PVMSD_REQUEST)systemBuffer;
++
++    /*
++     * Validar el lote entero antes de ejecutar: si una entrada no cierra no
++     * se aplica ninguna.
++     */
++    for (i = 0; i < count; i++) {
++        if (requests[i].ver != VMSD_VERSION) {
++            return STATUS_REVISION_MISMATCH;
++        }
++    }
++
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS
+ VmsdDispatchDeviceControl(
+     _In_ PDEVICE_OBJECT DeviceObject,
+     _In_ PIRP Irp
+@@ -105,22 +242,27 @@ VmsdDispatchDeviceControl
+ {
+     PIO_STACK_LOCATION irpSp;
+     NTSTATUS status;
++    ULONG_PTR information = 0;
+ 
+     UNREFERENCED_PARAMETER(DeviceObject);
+ 
+     irpSp = IoGetCurrentIrpStackLocation(Irp);
+ 
+-#pragma warning(push)
+-#pragma warning(disable:4065) /* switch sin casos: todo cae en default */
+-    switch (irpSp->Parameters.DeviceIoControl.IoControlCode) {
+-    default:
++    if (irpSp->Parameters.DeviceIoControl.IoControlCode ==
++        IOCTL_VMSD_HANDSHAKE) {
++        status = VmsdHandleHandshake(Irp);
++        if (NT_SUCCESS(status)) {
++            information = (ULONG_PTR)sizeof(VMSD_HANDSHAKE);
++        }
++    } else if (irpSp->Parameters.DeviceIoControl.IoControlCode ==
++               VMSD_BATCH_IOCTL(g_SessionFunction)) {
++        status = VmsdHandleBatch(Irp);
++    } else {
+         status = STATUS_INVALID_DEVICE_REQUEST;
+-        break;
+-    }
+-#pragma warning(pop)
++    }
+ 
+     Irp->IoStatus.Status = status;
+-    Irp->IoStatus.Information = 0;
++    Irp->IoStatus.Information = information;
+     IoCompleteRequest(Irp, IO_NO_INCREMENT);
+ 
+     return status;
+@@ -150,6 +292,8 @@ DriverEntry
+     NTSTATUS status;
+ 
+     UNREFERENCED_PARAMETER(RegistryPath);
++
++    g_SessionFunction = VmsdGenerateSessionFunction();
+ 
+     status = VmsdBuildDeviceName(
+         DriverObject,

@@ -1,0 +1,295 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -11,6 +11,7 @@ preambulo
+ #define VMSD_MAX_BATCH 64
+ #define VMSD_OP_READ 1
+ #define VMSD_OP_WRITE 2
++#define VMSD_OP_MOUSE 3
+ #define VMSD_MOUSE_QUEUE_DEPTH 8
+ #define VMSD_MOUSE_EXTENSION_SCAN_BYTES 0x200
+ 
+@@ -62,8 +63,17 @@ preambulo
+ 
+ static PDRIVER_OBJECT g_MouclassDriver = NULL;
+ static PFILE_OBJECT g_MouseClassFileObject = NULL;
++static PDEVICE_OBJECT g_MouseClassDevice = NULL;
+ static PVOID g_MouseClassServiceCallback = NULL;
+ static VMSD_MOUSE_QUEUE g_MouseQueue;
++
++static KTIMER g_MouseTimer;
++static KDPC g_MouseDpc;
++static KSPIN_LOCK g_MouseTimerLock;
++static BOOLEAN g_MouseTimerRunning = FALSE;
++static LARGE_INTEGER g_MouseInterval;
++static LARGE_INTEGER g_MouseNextTick;
++static LARGE_INTEGER g_MouseQpcFrequency;
+ 
+ /*
+  * \Device\ + nombre de sesion del driver. El loader registra el servicio con
+@@ -550,6 +560,10 @@ VmsdHandleBatch
+     /* Solo las lecturas consumen OutputBufferLength. */
+     totalBytes = 0;
+     for (i = 0; i < count; i++) {
++        if (requests[i].op == VMSD_OP_MOUSE) {
++            continue;
++        }
++
+         if (requests[i].size == 0 ||
+             requests[i].size > MAXULONG) {
+             return STATUS_INVALID_PARAMETER;
+@@ -632,6 +646,8 @@ VmsdHandleBatch
+                 &transferred
+                 );
+             written += transferred;
++        } else if (requests[i].op == VMSD_OP_MOUSE) {
++            status = VmsdMouseControl(&requests[i]);
+         } else {
+             status = STATUS_INVALID_PARAMETER;
+         }
+@@ -1033,6 +1049,211 @@ VmsdMouseQueuePop
+     KeReleaseSpinLock(&g_MouseQueue.Lock, oldIrql);
+ }
+ 
++static BOOLEAN
++VmsdMouseQueuePop(
++    _Out_ PMOUSE_INPUT_DATA Packet
++    )
++{
++    KIRQL oldIrql;
++    BOOLEAN havePacket;
++    ULONG tail;
++
++    KeAcquireSpinLock(&g_MouseQueue.Lock, &oldIrql);
++
++    havePacket = (g_MouseQueue.Count != 0);
++    if (havePacket) {
++        tail = (g_MouseQueue.Head + VMSD_MOUSE_QUEUE_DEPTH -
++                g_MouseQueue.Count) % VMSD_MOUSE_QUEUE_DEPTH;
++        *Packet = g_MouseQueue.Entries[tail];
++        g_MouseQueue.Count--;
++    }
++
++    KeReleaseSpinLock(&g_MouseQueue.Lock, oldIrql);
++
++    return havePacket;
++}
++
++static VOID
++VmsdMouseQueueDrain(VOID)
++{
++    KIRQL oldIrql;
++
++    KeAcquireSpinLock(&g_MouseQueue.Lock, &oldIrql);
++    g_MouseQueue.Head = 0;
++    g_MouseQueue.Count = 0;
++    KeReleaseSpinLock(&g_MouseQueue.Lock, oldIrql);
++}
++
++/*
++ * Rearme por QPC: el proximo tick se calcula sobre una grilla fija, no sobre
++ * "ahora + periodo", para que el error no se acumule.
++ */
++static VOID
++VmsdMouseTimerRearm(VOID)
++{
++    LARGE_INTEGER now;
++    LARGE_INTEGER delta;
++    LARGE_INTEGER dueTime;
++    KIRQL oldIrql;
++
++    KeAcquireSpinLock(&g_MouseTimerLock, &oldIrql);
++
++    if (!g_MouseTimerRunning) {
++        KeReleaseSpinLock(&g_MouseTimerLock, oldIrql);
++        return;
++    }
++
++    now = KeQueryPerformanceCounter(NULL);
++
++    g_MouseNextTick.QuadPart += g_MouseInterval.QuadPart;
++    delta.QuadPart = g_MouseNextTick.QuadPart - now.QuadPart;
++    if (delta.QuadPart <= 0) {
++        g_MouseNextTick.QuadPart = now.QuadPart + g_MouseInterval.QuadPart;
++        delta.QuadPart = g_MouseInterval.QuadPart;
++    }
++
++    dueTime.QuadPart = -(delta.QuadPart * 10000000 /
++                         g_MouseQpcFrequency.QuadPart);
++    if (dueTime.QuadPart >= 0) {
++        dueTime.QuadPart = -1;
++    }
++
++    KeSetTimer(&g_MouseTimer, dueTime, &g_MouseDpc);
++
++    KeReleaseSpinLock(&g_MouseTimerLock, oldIrql);
++}
++
++static VOID
++VmsdMouseDpc(
++    _In_ PKDPC Dpc,
++    _In_opt_ PVOID DeferredContext,
++    _In_opt_ PVOID SystemArgument1,
++    _In_opt_ PVOID SystemArgument2
++    )
++{
++    MOUSE_INPUT_DATA packet;
++    ULONG consumed = 0;
++
++    UNREFERENCED_PARAMETER(Dpc);
++    UNREFERENCED_PARAMETER(DeferredContext);
++    UNREFERENCED_PARAMETER(SystemArgument1);
++    UNREFERENCED_PARAMETER(SystemArgument2);
++
++    if (VmsdMouseQueuePop(&packet) &&
++        g_MouseClassServiceCallback != NULL &&
++        g_MouseClassDevice != NULL) {
++        packet.Flags = MOUSE_MOVE_RELATIVE;
++
++#pragma warning(push)
++#pragma warning(disable:4055) /* PVOID -> puntero a funcion */
++#pragma warning(disable:4152) /* puntero a datos -> puntero a funcion */
++        ((PSERVICE_CALLBACK_ROUTINE)g_MouseClassServiceCallback)(
++            g_MouseClassDevice,
++            &packet,
++            &packet + 1,
++            &consumed
++            );
++#pragma warning(pop)
++    }
++
++    VmsdMouseTimerRearm();
++}
++
++static VOID
++VmsdMouseTimerInitialize(VOID)
++{
++    LARGE_INTEGER counter;
++
++    KeInitializeSpinLock(&g_MouseTimerLock);
++    KeInitializeTimer(&g_MouseTimer);
++    KeInitializeDpc(&g_MouseDpc, VmsdMouseDpc, NULL);
++
++    counter = KeQueryPerformanceCounter(&g_MouseQpcFrequency);
++    UNREFERENCED_PARAMETER(counter);
++
++    if (g_MouseQpcFrequency.QuadPart <= 0) {
++        g_MouseQpcFrequency.QuadPart = 10000000;
++    }
++}
++
++static VOID
++VmsdMouseTimerStart(
++    _In_ ULONG Rate
++    )
++{
++    LARGE_INTEGER now;
++    LARGE_INTEGER dueTime;
++    LARGE_INTEGER interval100ns;
++    KIRQL oldIrql;
++
++    KeAcquireSpinLock(&g_MouseTimerLock, &oldIrql);
++
++    g_MouseInterval.QuadPart = g_MouseQpcFrequency.QuadPart / Rate;
++    if (g_MouseInterval.QuadPart <= 0) {
++        g_MouseInterval.QuadPart = 1;
++    }
++
++    now = KeQueryPerformanceCounter(NULL);
++    g_MouseNextTick.QuadPart = now.QuadPart + g_MouseInterval.QuadPart;
++    g_MouseTimerRunning = TRUE;
++
++    interval100ns.QuadPart = 10000000 / (LONGLONG)Rate;
++    if (interval100ns.QuadPart <= 0) {
++        interval100ns.QuadPart = 1;
++    }
++
++    dueTime.QuadPart = -interval100ns.QuadPart;
++    KeSetTimer(&g_MouseTimer, dueTime, &g_MouseDpc);
++
++    KeReleaseSpinLock(&g_MouseTimerLock, oldIrql);
++}
++
++static VOID
++VmsdMouseTimerStop(VOID)
++{
++    KIRQL oldIrql;
++
++    KeAcquireSpinLock(&g_MouseTimerLock, &oldIrql);
++    g_MouseTimerRunning = FALSE;
++    (VOID)KeCancelTimer(&g_MouseTimer);
++    KeReleaseSpinLock(&g_MouseTimerLock, oldIrql);
++}
++
++/*
++ * El IOCTL solo encola el objetivo y arranca o para el timer; la inyeccion
++ * la hace el DPC, sin locks tomados.
++ */
++static NTSTATUS
++VmsdMouseControl(
++    _In_ PVMSD_REQUEST Request
++    )
++{
++    MOUSE_INPUT_DATA packet;
++    ULONG rate;
++
++    rate = Request->pid;
++
++    if (rate == 0) {
++        VmsdMouseTimerStop();
++        return STATUS_SUCCESS;
++    }
++
++    /* // VERIFICAR: 125/500/1000; cualquier otro valor cae a 500. */
++    if (rate != 125 && rate != 500 && rate != 1000) {
++        rate = 500;
++    }
++
++    RtlZeroMemory(&packet, sizeof(packet));
++    packet.LastX = (LONG)(ULONG)Request->base;
++    packet.LastY = (LONG)(ULONG)Request->size;
++    packet.Buttons = (ULONG)(Request->out & 0xFFFFFFFF);
++
++    VmsdMouseQueuePush(&packet);
++    VmsdMouseTimerStart(rate);
++
++    return STATUS_SUCCESS;
++}
++
+ static NTSTATUS
+ VmsdMouclassInitialize(VOID)
+ {
+@@ -1123,6 +1344,7 @@ VmsdMouclassInitialize
+ 
+     g_MouclassDriver = driverObject;
+     g_MouseClassFileObject = fileObject;
++    g_MouseClassDevice = deviceObject;
+     g_MouseClassServiceCallback = callback;
+ 
+ #if DBG
+@@ -1140,6 +1362,7 @@ VmsdMouclassUninitialize
+ VmsdMouclassUninitialize(VOID)
+ {
+     g_MouseClassServiceCallback = NULL;
++    g_MouseClassDevice = NULL;
+ 
+     if (g_MouseClassFileObject != NULL) {
+         ObDereferenceObject(g_MouseClassFileObject);
+@@ -1158,6 +1381,10 @@ VmsdUnload
+     )
+ {
+     UNREFERENCED_PARAMETER(DriverObject);
++
++    VmsdMouseTimerStop();
++    KeFlushQueuedDpcs();
++    VmsdMouseQueueDrain();
+ 
+     VmsdMouclassUninitialize();
+ 
+@@ -1213,6 +1440,7 @@ DriverEntry
+     DriverObject->DriverUnload = VmsdUnload;
+ 
+     VmsdMouseQueueInitialize();
++    VmsdMouseTimerInitialize();
+     (VOID)VmsdMouclassInitialize();
+ 
+     return STATUS_SUCCESS;

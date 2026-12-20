@@ -1,0 +1,525 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -1,4 +1,7 @@ preambulo
+ #include <ntddk.h>
++#include <kbdmou.h>
++#include <ntddmou.h>
++#include <ntimage.h>
+ #define VMSD_POOL_TAG 'vMsD'
+ 
+ #define VMSD_HEX_PREFIX_CCH 8
+@@ -8,6 +11,8 @@ preambulo
+ #define VMSD_MAX_BATCH 64
+ #define VMSD_OP_READ 1
+ #define VMSD_OP_WRITE 2
++#define VMSD_MOUSE_QUEUE_DEPTH 8
++#define VMSD_MOUSE_EXTENSION_SCAN_BYTES 0x200
+ 
+ #define VMSD_HANDSHAKE_FUNC 0x800
+ /* // VERIFICAR: rango de function por sesion 0x801-0xFFF (0x7FF valores). */
+@@ -45,8 +50,20 @@ preambulo
+ C_ASSERT(sizeof(VMSD_REQUEST) == 40);
+ C_ASSERT(sizeof(VMSD_HANDSHAKE) == 12);
+ 
++typedef struct _VMSD_MOUSE_QUEUE {
++    KSPIN_LOCK Lock;
++    MOUSE_INPUT_DATA Entries[VMSD_MOUSE_QUEUE_DEPTH];
++    ULONG Head;
++    ULONG Count;
++} VMSD_MOUSE_QUEUE;
++
+ static PDEVICE_OBJECT g_DeviceObject = NULL;
+ static ULONG g_SessionFunction = 0;
++
++static PDRIVER_OBJECT g_MouclassDriver = NULL;
++static PFILE_OBJECT g_MouseClassFileObject = NULL;
++static PVOID g_MouseClassServiceCallback = NULL;
++static VMSD_MOUSE_QUEUE g_MouseQueue;
+ 
+ /*
+  * \Device\ + nombre de sesion del driver. El loader registra el servicio con
+@@ -674,12 +691,475 @@ VmsdAsciiEqualNoCase
+     return status;
+ }
+ 
++/*
++ * Enganche a mouclass sin pattern scan.
++ *
++ * 1. ObReferenceObjectByName(\Driver\Mouclass) da el driver y su imagen.
++ * 2. MouseClassServiceCallback se resuelve por el directorio de exports del
++ *    PE: DriverStart + IMAGE_EXPORT_DIRECTORY, siguiendo thunks 0xE9 y
++ *    forwarders.
++ * 3. Fallback: primer puntero de la extension del device que caiga dentro de
++ *    la imagen de mouclass.
++ * 4. El puntero queda guardado; el callback no se llama todavia.
++ */
++
++static BOOLEAN
++VmsdAsciiEqualNoCase(
++    _In_ PCSTR Left,
++    _In_ PCSTR Right,
++    _In_ SIZE_T Length
++    )
++{
++    SIZE_T i;
++
++    for (i = 0; i < Length; i++) {
++        CHAR a = Left[i];
++        CHAR b = Right[i];
++
++        if (a >= 'A' && a <= 'Z') {
++            a = (CHAR)(a - 'A' + 'a');
++        }
++        if (b >= 'A' && b <= 'Z') {
++            b = (CHAR)(b - 'A' + 'a');
++        }
++        if (a != b) {
++            return FALSE;
++        }
++    }
++
++    return TRUE;
++}
++
++static BOOLEAN
++VmsdAsciiEqual(
++    _In_ PCSTR Left,
++    _In_ PCSTR Right
++    )
++{
++    while (*Left != '\0' && *Left == *Right) {
++        Left++;
++        Right++;
++    }
++
++    return (*Left == '\0' && *Right == '\0');
++}
++
++static PVOID
++VmsdImageRvaToPtr(
++    _In_ PVOID ImageBase,
++    _In_ ULONG ImageSize,
++    _In_ ULONG Rva
++    )
++{
++    if (Rva == 0 || Rva >= ImageSize) {
++        return NULL;
++    }
++
++    return (PVOID)((PUCHAR)ImageBase + Rva);
++}
++
++static PVOID
++VmsdResolveForwarder(
++    _In_ PCSTR ForwarderName
++    )
++{
++    WCHAR functionName[64];
++    UNICODE_STRING routineName;
++    PCSTR separator;
++    PCSTR function;
++    SIZE_T moduleLength;
++    SIZE_T i;
++
++    separator = ForwarderName;
++    while (*separator != '\0' && *separator != '.') {
++        separator++;
++    }
++
++    if (*separator != '.') {
++        return NULL;
++    }
++
++    moduleLength = (SIZE_T)(separator - ForwarderName);
++    if (!((moduleLength == 8 &&
++           VmsdAsciiEqualNoCase(ForwarderName, "ntoskrnl", 8)) ||
++          (moduleLength == 3 &&
++           VmsdAsciiEqualNoCase(ForwarderName, "hal", 3)))) {
++        return NULL;
++    }
++
++    function = separator + 1;
++    if (*function == '\0') {
++        return NULL;
++    }
++
++    for (i = 0; i + 1 < sizeof(functionName) / sizeof(functionName[0]); i++) {
++        if (function[i] == '\0') {
++            break;
++        }
++        functionName[i] = (WCHAR)function[i];
++    }
++    functionName[i] = L'\0';
++
++    RtlInitUnicodeString(&routineName, functionName);
++    return MmGetSystemRoutineAddress(&routineName);
++}
++
++static PVOID
++VmsdFindExportUnsafe(
++    _In_ PVOID ImageBase,
++    _In_ ULONG ImageSize,
++    _In_ PCSTR Name
++    )
++{
++    PIMAGE_DOS_HEADER dosHeader;
++    PIMAGE_NT_HEADERS ntHeaders;
++    PIMAGE_EXPORT_DIRECTORY exportDirectory;
++    PULONG nameTable;
++    PULONG functionTable;
++    PUSHORT ordinalTable;
++    ULONG exportRva;
++    ULONG exportSize;
++    ULONG i;
++
++    if (ImageBase == NULL || ImageSize < sizeof(IMAGE_DOS_HEADER)) {
++        return NULL;
++    }
++
++    dosHeader = (PIMAGE_DOS_HEADER)ImageBase;
++    if (dosHeader->e_magic != IMAGE_DOS_SIGNATURE ||
++        dosHeader->e_lfanew <= 0 ||
++        (ULONG)dosHeader->e_lfanew + sizeof(IMAGE_NT_HEADERS) > ImageSize) {
++        return NULL;
++    }
++
++    ntHeaders = (PIMAGE_NT_HEADERS)((PUCHAR)ImageBase + dosHeader->e_lfanew);
++    if (ntHeaders->Signature != IMAGE_NT_SIGNATURE ||
++        ntHeaders->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
++        return NULL;
++    }
++
++    exportRva = ntHeaders->OptionalHeader.
++        DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].VirtualAddress;
++    exportSize = ntHeaders->OptionalHeader.
++        DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT].Size;
++    if (exportRva == 0 || exportSize == 0) {
++        return NULL;
++    }
++
++    exportDirectory = (PIMAGE_EXPORT_DIRECTORY)VmsdImageRvaToPtr(
++        ImageBase,
++        ImageSize,
++        exportRva
++        );
++    if (exportDirectory == NULL) {
++        return NULL;
++    }
++
++    nameTable = (PULONG)VmsdImageRvaToPtr(
++        ImageBase,
++        ImageSize,
++        exportDirectory->AddressOfNames
++        );
++    functionTable = (PULONG)VmsdImageRvaToPtr(
++        ImageBase,
++        ImageSize,
++        exportDirectory->AddressOfFunctions
++        );
++    ordinalTable = (PUSHORT)VmsdImageRvaToPtr(
++        ImageBase,
++        ImageSize,
++        exportDirectory->AddressOfNameOrdinals
++        );
++    if (nameTable == NULL || functionTable == NULL || ordinalTable == NULL) {
++        return NULL;
++    }
++
++    for (i = 0; i < exportDirectory->NumberOfNames; i++) {
++        PCSTR exportName;
++        ULONG functionRva;
++        PVOID function;
++        USHORT ordinal;
++
++        exportName = (PCSTR)VmsdImageRvaToPtr(
++            ImageBase,
++            ImageSize,
++            nameTable[i]
++            );
++        if (exportName == NULL || !VmsdAsciiEqual(exportName, Name)) {
++            continue;
++        }
++
++        ordinal = ordinalTable[i];
++        if (ordinal >= exportDirectory->NumberOfFunctions) {
++            return NULL;
++        }
++
++        functionRva = functionTable[ordinal];
++        function = VmsdImageRvaToPtr(ImageBase, ImageSize, functionRva);
++        if (function == NULL) {
++            return NULL;
++        }
++
++        /* Forwarder: el RVA cae dentro del propio directorio de exports. */
++        if (functionRva >= exportRva && functionRva < exportRva + exportSize) {
++            return VmsdResolveForwarder((PCSTR)function);
++        }
++
++        return function;
++    }
++
++    return NULL;
++}
++
++static PVOID
++VmsdFindExport(
++    _In_ PVOID ImageBase,
++    _In_ ULONG ImageSize,
++    _In_ PCSTR Name
++    )
++{
++    PVOID result = NULL;
++
++    __try {
++        result = VmsdFindExportUnsafe(ImageBase, ImageSize, Name);
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        result = NULL;
++    }
++
++    return result;
++}
++
++static PVOID
++VmsdFollowThunks(
++    _In_ PVOID Address,
++    _In_ PVOID ImageBase,
++    _In_ ULONG ImageSize
++    )
++{
++    ULONG i;
++    ULONG_PTR imageEnd;
++
++    imageEnd = (ULONG_PTR)ImageBase + ImageSize;
++
++    for (i = 0; i < 8; i++) {
++        PUCHAR code;
++        LONG displacement;
++
++        code = (PUCHAR)Address;
++        if ((ULONG_PTR)code < (ULONG_PTR)ImageBase ||
++            (ULONG_PTR)code + 5 > imageEnd) {
++            break;
++        }
++
++        if (code[0] != 0xE9) {
++            break;
++        }
++
++        displacement = *(PLONG)(code + 1);
++        Address = (PVOID)(code + 5 + displacement);
++    }
++
++    return Address;
++}
++
++static PVOID
++VmsdFindCallbackInExtension(
++    _In_ PDEVICE_OBJECT DeviceObject,
++    _In_ PVOID ImageBase,
++    _In_ ULONG ImageSize
++    )
++{
++    PUCHAR extension;
++    ULONG_PTR imageEnd;
++    ULONG offset;
++    PVOID result = NULL;
++
++    extension = (PUCHAR)DeviceObject->DeviceExtension;
++    if (extension == NULL || ImageSize == 0) {
++        return NULL;
++    }
++
++    imageEnd = (ULONG_PTR)ImageBase + ImageSize;
++
++    __try {
++        for (offset = 0;
++             offset + sizeof(PVOID) <= VMSD_MOUSE_EXTENSION_SCAN_BYTES;
++             offset += sizeof(PVOID)) {
++            PVOID value;
++
++            value = *(PVOID *)(extension + offset);
++            if ((ULONG_PTR)value >= (ULONG_PTR)ImageBase &&
++                (ULONG_PTR)value < imageEnd) {
++                result = value;
++                break;
++            }
++        }
++    } __except (EXCEPTION_EXECUTE_HANDLER) {
++        result = NULL;
++    }
++
++    return result;
++}
++
++static VOID
++VmsdMouseQueueInitialize(VOID)
++{
++    RtlZeroMemory(&g_MouseQueue, sizeof(g_MouseQueue));
++    KeInitializeSpinLock(&g_MouseQueue.Lock);
++}
++
++VOID
++VmsdMouseQueuePush(
++    _In_ const MOUSE_INPUT_DATA *Packet
++    )
++{
++    KIRQL oldIrql;
++    ULONG index;
++
++    if (Packet == NULL) {
++        return;
++    }
++
++    KeAcquireSpinLock(&g_MouseQueue.Lock, &oldIrql);
++
++    index = g_MouseQueue.Head;
++    g_MouseQueue.Entries[index] = *Packet;
++    g_MouseQueue.Head = (index + 1) % VMSD_MOUSE_QUEUE_DEPTH;
++
++    if (g_MouseQueue.Count < VMSD_MOUSE_QUEUE_DEPTH) {
++        g_MouseQueue.Count++;
++    }
++
++    KeReleaseSpinLock(&g_MouseQueue.Lock, oldIrql);
++}
++
++static NTSTATUS
++VmsdMouclassInitialize(VOID)
++{
++    NTSTATUS status;
++    UNICODE_STRING driverName;
++    UNICODE_STRING deviceName;
++    PDRIVER_OBJECT driverObject = NULL;
++    PFILE_OBJECT fileObject = NULL;
++    PDEVICE_OBJECT deviceObject = NULL;
++    PVOID imageBase;
++    ULONG imageSize;
++    PVOID callback;
++
++    RtlInitUnicodeString(&driverName, L"\\Driver\\Mouclass");
++    status = ObReferenceObjectByName(
++        &driverName,
++        OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE,
++        NULL,
++        0,
++        *IoDriverObjectType,
++        KernelMode,
++        NULL,
++        (PVOID *)&driverObject
++        );
++    if (!NT_SUCCESS(status)) {
++        return status;
++    }
++
++    imageBase = driverObject->DriverStart;
++    imageSize = driverObject->DriverSize;
++
++    callback = VmsdFindExport(
++        imageBase,
++        imageSize,
++        "MouseClassServiceCallback"
++        );
++    if (callback != NULL) {
++        callback = VmsdFollowThunks(callback, imageBase, imageSize);
++    }
++
++    RtlInitUnicodeString(&deviceName, L"\\Device\\PointerClass0");
++    status = IoGetDeviceObjectPointer(
++        &deviceName,
++        FILE_READ_ATTRIBUTES,
++        &fileObject,
++        &deviceObject
++        );
++    if (!NT_SUCCESS(status)) {
++        ObDereferenceObject(driverObject);
++        return status;
++    }
++
++    if (deviceObject->DriverObject != driverObject) {
++        ObDereferenceObject(fileObject);
++        ObDereferenceObject(driverObject);
++        return STATUS_OBJECT_TYPE_MISMATCH;
++    }
++
++    if (callback == NULL) {
++        PDEVICE_OBJECT lowerDevice;
++
++        /* // VERIFICAR: sin export, se busca el callback en la extension. */
++        callback = VmsdFindCallbackInExtension(
++            deviceObject,
++            imageBase,
++            imageSize
++            );
++
++        if (callback == NULL) {
++            lowerDevice = IoGetLowerDeviceObject(deviceObject);
++            if (lowerDevice != NULL) {
++                callback = VmsdFindCallbackInExtension(
++                    lowerDevice,
++                    imageBase,
++                    imageSize
++                    );
++                ObDereferenceObject(lowerDevice);
++            }
++        }
++    }
++
++    if (callback == NULL ||
++        (ULONG_PTR)callback < (ULONG_PTR)MmSystemRangeStart) {
++        ObDereferenceObject(fileObject);
++        ObDereferenceObject(driverObject);
++        return STATUS_NOT_FOUND;
++    }
++
++    g_MouclassDriver = driverObject;
++    g_MouseClassFileObject = fileObject;
++    g_MouseClassServiceCallback = callback;
++
++#if DBG
++    DbgPrint(
++        "VMSD: mouclass=%p callback=%p\n",
++        driverObject,
++        callback
++        );
++#endif
++
++    return STATUS_SUCCESS;
++}
++
++static VOID
++VmsdMouclassUninitialize(VOID)
++{
++    g_MouseClassServiceCallback = NULL;
++
++    if (g_MouseClassFileObject != NULL) {
++        ObDereferenceObject(g_MouseClassFileObject);
++        g_MouseClassFileObject = NULL;
++    }
++
++    if (g_MouclassDriver != NULL) {
++        ObDereferenceObject(g_MouclassDriver);
++        g_MouclassDriver = NULL;
++    }
++}
++
+ static VOID
+ VmsdUnload(
+     _In_ PDRIVER_OBJECT DriverObject
+     )
+ {
+     UNREFERENCED_PARAMETER(DriverObject);
++
++    VmsdMouclassUninitialize();
+ 
+     if (g_DeviceObject != NULL) {
+         IoDeleteDevice(g_DeviceObject);
+@@ -732,5 +1212,8 @@ DriverEntry
+         VmsdDispatchDeviceControl;
+     DriverObject->DriverUnload = VmsdUnload;
+ 
++    VmsdMouseQueueInitialize();
++    (VOID)VmsdMouclassInitialize();
++
+     return STATUS_SUCCESS;
+ }

@@ -1,0 +1,183 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -2115,6 +2115,180 @@ VmsdDeltaAbs
+     return TRUE;
+ }
+ 
++/*
++ * Reparto de deltas grandes.
++ *
++ * - Tope por reporte: 10 cuentas a 500 Hz, escalado por rate
++ *   (cap = 10 * rate / 500).
++ * - Las magnitudes no crecen dentro de un movimiento.
++ * - Nunca dos pares (dx, dy) iguales seguidos: si se repite, se recorta una
++ *   cuenta del eje dominante y el reporte puede quedar en cero.
++ */
++
++#define VMSD_DELTA_REF_RATE_HZ 500
++#define VMSD_DELTA_REF_CAP 10
++#define VMSD_DELTA_CAP_MIN 1
++#define VMSD_DELTA_CAP_MAX 64
++
++typedef struct _VMSD_DELTA_CONFIG {
++    ULONG ReferenceRateHz;
++    ULONG ReferenceCap;
++    ULONG CapMin;
++    ULONG CapMax;
++} VMSD_DELTA_CONFIG;
++
++typedef struct _VMSD_DELTA_STATE {
++    ULONG RateHz;
++    LONG Cap;
++    LONG LastX;
++    LONG LastY;
++    LONG LastMagnitude;
++    BOOLEAN HaveLast;
++} VMSD_DELTA_STATE;
++
++typedef struct _VMSD_DELTA {
++    VMSD_DELTA_CONFIG Config;
++    VMSD_DELTA_STATE State;
++} VMSD_DELTA;
++
++static LONG
++VmsdDeltaAbs(
++    _In_ LONG Value
++    )
++{
++    return (Value < 0) ? -Value : Value;
++}
++
++static LONG
++VmsdDeltaSign(
++    _In_ LONG Value
++    )
++{
++    if (Value < 0) {
++        return -1;
++    }
++    if (Value > 0) {
++        return 1;
++    }
++
++    return 0;
++}
++
++VOID
++VmsdDeltaInitialize(
++    _Out_ VMSD_DELTA *Delta
++    )
++{
++    RtlZeroMemory(Delta, sizeof(*Delta));
++
++    Delta->Config.ReferenceRateHz = VMSD_DELTA_REF_RATE_HZ;
++    Delta->Config.ReferenceCap = VMSD_DELTA_REF_CAP;
++    Delta->Config.CapMin = VMSD_DELTA_CAP_MIN;
++    Delta->Config.CapMax = VMSD_DELTA_CAP_MAX;
++
++    Delta->State.RateHz = VMSD_DELTA_REF_RATE_HZ;
++    Delta->State.Cap = VMSD_DELTA_REF_CAP;
++}
++
++VOID
++VmsdDeltaSetRate(
++    _Inout_ VMSD_DELTA *Delta,
++    _In_ ULONG RateHz
++    )
++{
++    ULONGLONG cap;
++
++    if (RateHz == 0) {
++        RateHz = VMSD_DELTA_REF_RATE_HZ;
++    }
++
++    cap = (ULONGLONG)Delta->Config.ReferenceCap * (ULONGLONG)RateHz /
++          (ULONGLONG)Delta->Config.ReferenceRateHz;
++
++    if (cap < Delta->Config.CapMin) {
++        cap = Delta->Config.CapMin;
++    } else if (cap > Delta->Config.CapMax) {
++        cap = Delta->Config.CapMax;
++    }
++
++    Delta->State.RateHz = RateHz;
++    Delta->State.Cap = (LONG)cap;
++}
++
++VOID
++VmsdDeltaBegin(
++    _Inout_ VMSD_DELTA *Delta
++    )
++{
++    Delta->State.LastX = 0;
++    Delta->State.LastY = 0;
++    Delta->State.LastMagnitude = Delta->State.Cap * 2;
++    Delta->State.HaveLast = FALSE;
++}
++
++VOID
++VmsdDeltaShape(
++    _Inout_ VMSD_DELTA *Delta,
++    _Inout_ PLONG DeltaX,
++    _Inout_ PLONG DeltaY
++    )
++{
++    LONG dx = *DeltaX;
++    LONG dy = *DeltaY;
++    LONG cap = Delta->State.Cap;
++    LONG magnitude;
++
++    if (cap < 1) {
++        cap = 1;
++    }
++
++    if (dx > cap) {
++        dx = cap;
++    } else if (dx < -cap) {
++        dx = -cap;
++    }
++    if (dy > cap) {
++        dy = cap;
++    } else if (dy < -cap) {
++        dy = -cap;
++    }
++
++    /* Magnitudes decrecientes dentro del movimiento. */
++    magnitude = VmsdDeltaAbs(dx) + VmsdDeltaAbs(dy);
++    if (Delta->State.HaveLast && magnitude > Delta->State.LastMagnitude) {
++        if (Delta->State.LastMagnitude <= 0) {
++            dx = 0;
++            dy = 0;
++        } else {
++            dx = dx * Delta->State.LastMagnitude / magnitude;
++            dy = dy * Delta->State.LastMagnitude / magnitude;
++        }
++    }
++
++    /* Sin pares repetidos: recortar una cuenta del eje dominante. */
++    if (Delta->State.HaveLast &&
++        dx == Delta->State.LastX &&
++        dy == Delta->State.LastY) {
++        if (dx != 0 && VmsdDeltaAbs(dx) >= VmsdDeltaAbs(dy)) {
++            dx -= VmsdDeltaSign(dx);
++        } else if (dy != 0) {
++            dy -= VmsdDeltaSign(dy);
++        }
++    }
++
++    magnitude = VmsdDeltaAbs(dx) + VmsdDeltaAbs(dy);
++
++    *DeltaX = dx;
++    *DeltaY = dy;
++
++    if (magnitude != 0) {
++        Delta->State.LastX = dx;
++        Delta->State.LastY = dy;
++        Delta->State.LastMagnitude = magnitude;
++        Delta->State.HaveLast = TRUE;
++    }
++}
++
+ static NTSTATUS
+ VmsdMouclassInitialize(VOID)
+ {

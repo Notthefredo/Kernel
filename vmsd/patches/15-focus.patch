@@ -1,0 +1,112 @@
+--- a/vmsd.c
++++ b/vmsd.c
+@@ -31,6 +31,9 @@ preambulo
+ 
+ #define IOCTL_VMSD_LANDING \
+     CTL_CODE(FILE_DEVICE_UNKNOWN, 0x7FF, METHOD_BUFFERED, VMSD_IOCTL_ACCESS)
++
++#define IOCTL_VMSD_FOCUS \
++    CTL_CODE(FILE_DEVICE_UNKNOWN, 0x7FE, METHOD_BUFFERED, VMSD_IOCTL_ACCESS)
+ 
+ #pragma pack(push, 8)
+ 
+@@ -78,6 +81,8 @@ preambulo
+ 
+ static PDEVICE_OBJECT g_DeviceObject = NULL;
+ static ULONG g_SessionFunction = 0;
++static ULONG g_OwnerPid = 0;
++static volatile LONG g_ForegroundPid = 0;
+ 
+ static PDRIVER_OBJECT g_MouclassDriver = NULL;
+ static PFILE_OBJECT g_MouseClassFileObject = NULL;
+@@ -198,11 +203,48 @@ VmsdHandleFocus
+     _In_ PIRP Irp
+     )
+ {
++    PIO_STACK_LOCATION irpSp;
++
+     UNREFERENCED_PARAMETER(DeviceObject);
++
++    irpSp = IoGetCurrentIrpStackLocation(Irp);
++    if (irpSp->MajorFunction == IRP_MJ_CREATE) {
++        g_OwnerPid = (ULONG)(ULONG_PTR)PsGetCurrentProcessId();
++    }
+ 
+     Irp->IoStatus.Status = STATUS_SUCCESS;
+     Irp->IoStatus.Information = 0;
+     IoCompleteRequest(Irp, IO_NO_INCREMENT);
++
++    return STATUS_SUCCESS;
++}
++
++/*
++ * El servicio empuja el pid del thread de primer plano; el DPC solo compara
++ * contra el pid del que abrio el device, sin salir a user mode.
++ */
++static NTSTATUS
++VmsdHandleFocus(
++    _In_ PIRP Irp
++    )
++{
++    PIO_STACK_LOCATION irpSp;
++    PVOID systemBuffer;
++
++    irpSp = IoGetCurrentIrpStackLocation(Irp);
++    if (irpSp->Parameters.DeviceIoControl.InputBufferLength < sizeof(ULONG)) {
++        return STATUS_BUFFER_TOO_SMALL;
++    }
++
++    systemBuffer = Irp->AssociatedIrp.SystemBuffer;
++    if (systemBuffer == NULL) {
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
++
++    InterlockedExchange(
++        &g_ForegroundPid,
++        (LONG)(*(ULONG *)systemBuffer)
++        );
+ 
+     return STATUS_SUCCESS;
+ }
+@@ -722,6 +764,9 @@ VmsdDispatchDeviceControl
+         status = VmsdHandleBatch(Irp, &bytesRead);
+         information = bytesRead;
+     } else if (irpSp->Parameters.DeviceIoControl.IoControlCode ==
++               IOCTL_VMSD_FOCUS) {
++        status = VmsdHandleFocus(Irp);
++    } else if (irpSp->Parameters.DeviceIoControl.IoControlCode ==
+                IOCTL_VMSD_LANDING) {
+         status = VmsdHandleLanding(Irp);
+         if (NT_SUCCESS(status)) {
+@@ -1188,6 +1233,18 @@ VmsdHasForegroundFocus
+     KeReleaseSpinLock(&g_MouseTimerLock, oldIrql);
+ }
+ 
++static BOOLEAN
++VmsdHasForegroundFocus(VOID)
++{
++    ULONG owner;
++    ULONG foreground;
++
++    owner = g_OwnerPid;
++    foreground = (ULONG)g_ForegroundPid;
++
++    return (owner != 0 && owner == foreground);
++}
++
+ static VOID
+ VmsdMouseDpc(
+     _In_ PKDPC Dpc,
+@@ -1204,6 +1261,12 @@ VmsdMouseDpc
+     UNREFERENCED_PARAMETER(DeferredContext);
+     UNREFERENCED_PARAMETER(SystemArgument1);
+     UNREFERENCED_PARAMETER(SystemArgument2);
++
++    /* Sin foco no se toca la cola ni el pendiente: se retoma sin salto. */
++    if (!VmsdHasForegroundFocus()) {
++        VmsdMouseTimerRearm();
++        return;
++    }
+ 
+     callback = VmsdResolveServiceCallback();
+ 
