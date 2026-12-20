@@ -1,0 +1,8 @@
+build/
+*.sys
+*.pdb
+*.obj
+*.ilk
+*.exp
+*.lib
+.vs/
